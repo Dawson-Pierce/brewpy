@@ -40,8 +40,8 @@ class GeneratorTests(unittest.TestCase):
         emitted = generator.generate(ROOT / "brew")
         for density, package in [('Gaussian', 'gaussian'), ('GGIW', 'ggiw'), ('USGGIW', 'usggiw')]:
             self.assertIn(f'brewpy_bind_categorical_intent<models::{density}<>>(m, "{density}")', emitted)
-        self.assertIn('const filters::Filter<TG>&', emitted)
-        self.assertIn('const filters::Filter<TUS>&', emitted)
+        for density in ('TrajectoryGGIW', 'TrajectoryUSGGIW'):
+            self.assertIn(f'const filters::Filter<models::{density}<>>&', emitted)
 
     def test_rfs_constructors_only_accept_matching_filters(self):
         _, models, filters, rfs, _, _ = generator.scan_headers(ROOT / "brew/include")
@@ -56,6 +56,25 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn('py::class_<filters::TmEkf<>, filters::Filter<models::TemplatePose<>>>', emitted_filters)
         self.assertIn('py::class_<filters::ImmTmEkf<>, filters::Filter<models::TemplatePose<>>>', emitted_filters)
         self.assertNotIn('set_intent_estimator', emitted_filters)
+
+    def test_python_class_and_function_names_come_from_annotations(self):
+        emitted = generator.emit_python([
+            dict(kind='class', type='example::Density', namespace='models', name='NewDensity',
+                 constructors=[[]], fields=['mass'], methods=['evaluate']),
+            dict(kind='function', namespace='utils', name='new_operation',
+                 function='example::operation', params=[['value', 'double']]),
+        ], 'late')
+        self.assertIn('py::class_<example::Density>', emitted)
+        self.assertIn('"NewDensity"', emitted)
+        self.assertIn('&example::Density::evaluate', emitted)
+        self.assertIn('return example::operation(value)', emitted)
+
+    def test_every_annotated_density_gets_each_compatible_rfs(self):
+        _, models, filters, rfs, _, _ = generator.scan_headers(ROOT / 'brew/include')
+        emitted = generator.emit_rfs(models, rfs, filters)
+        for model in models:
+            for algorithm in rfs:
+                self.assertIn(f'"{model.name}{algorithm.name}"', emitted)
 
 
 if __name__ == "__main__":

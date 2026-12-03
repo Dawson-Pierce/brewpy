@@ -19,6 +19,111 @@ def mixture(*pairs):
 
 
 class SphericalTrackingTests(unittest.TestCase):
+    def handoff_tracker(self, initial, **settings):
+        config = dict(extract_threshold=.5, prune_threshold=0., merge_threshold=1e-8,
+                      prob_detection=0., prob_survive=1.)
+        config.update(settings)
+        tracker = brewpy.multiObjectTrackers.USGGIWPHD(
+            brewpy.multiObjectTrackers.SphericalPHDConfig(**config))
+        tracker.set_intensity(initial)
+        tracker.cleanup()
+        return tracker
+
+    def assert_mixture_equal(self, actual, expected):
+        self.assertEqual(actual.size(), expected.size())
+        for i in range(actual.size()):
+            self.assertAlmostEqual(actual.weight(i), expected.weight(i))
+            for name in ('direction', 'angular_velocity', 'covariance', 'V'):
+                np.testing.assert_allclose(getattr(actual.component(i), name),
+                                           getattr(expected.component(i), name), atol=1e-13)
+
+    def test_handoff_stores_each_prefix_and_closes_without_duplicate_evidence(self):
+        fusion = brewpy.utils.fusion.ReportFusion(6.)
+        initial = [mixture((x, w)) for x, w in [(0., .6), (2., .8), (4., .7)]]
+        trackers = [self.handoff_tracker(m) for m in initial]
+        first_hop = fusion.reduce(fusion.unite(initial[0], initial[1]))
+        last_hop = fusion.reduce(fusion.unite(first_hop, initial[2]))
+        rings, pooled = fusion.handoff_rings([trackers], [initial])
+        self.assert_mixture_equal(trackers[1].mixture(), first_hop)
+        for actual in (trackers[0].mixture(), trackers[2].mixture(), rings[0], pooled):
+            self.assert_mixture_equal(actual, last_hop)
+        self.assertAlmostEqual(trackers[0].mixture().weight(0), .8)
+        self.assertEqual(fusion.handoff_rings([], [])[1].size(), 0)
+
+    def test_handoff_does_not_transmit_unreported_coasting_components(self):
+        leader = self.handoff_tracker(mixture((0., .8), (40., .9)), fov_radius_deg=5.)
+        follower = self.handoff_tracker(mixture((2., .9)), fov_radius_deg=5.)
+        reports = [leader.report_mixture(np.array([[0., 0.]])),
+                   follower.report_mixture(np.array([[90., 0.]]))]
+        fusion = brewpy.utils.fusion.ReportFusion(6.)
+        rings, pooled = fusion.handoff_rings([[leader, follower]], [reports])
+        expected = mixture((0., .8))
+        for posterior in (leader.mixture(), follower.mixture(), rings[0], pooled):
+            self.assert_mixture_equal(posterior, expected)
+        with self.assertRaises(ValueError):
+            fusion.handoff_rings([[leader]], [])
+        with self.assertRaises(ValueError):
+            fusion.handoff_rings([[leader]], [[]])
+
+    def test_received_velocity_is_used_by_next_prediction_and_weak_states_survive(self):
+        moving = brewpy.models.USGGIW(12., 2., np.array([1., 0., 0.]),
+                                     np.array([.01, .005]), np.eye(4)*.001, 10., np.eye(2)*.01)
+        incoming = brewpy.models.USGGIWMixture()
+        incoming.add_component(moving, .8)
+        incoming.add_component(state(40.), .2)
+        leader = self.handoff_tracker(incoming)
+        follower = self.handoff_tracker(mixture())
+        rings, _ = brewpy.utils.fusion.ReportFusion(6.).handoff_rings(
+            [[leader, follower]], [[incoming, mixture()]])
+        self.assertEqual(follower.mixture().size(), 1)
+        self.assertEqual(rings[0].size(), 1)
+        expected_r, expected_v = brewpy.utils.sphere.propagate(
+            moving.direction, moving.angular_velocity, 2.)
+        follower.set_extract_threshold(0.)
+        follower.predict(1, 2.)
+        follower.cleanup()
+        complete = follower.mixture()
+        received = complete.component(0)
+        np.testing.assert_allclose(received.direction, expected_r, atol=1e-13)
+        np.testing.assert_allclose(received.angular_velocity, expected_v, atol=1e-13)
+        self.assertEqual(complete.size(), 2)
+        self.assertAlmostEqual(sum(complete.weight(i) for i in range(complete.size())), 1.)
+        # Stored posteriors and returned ground reports must not share mutable state.
+        np.testing.assert_allclose(leader.mixture().component(0).direction, moving.direction)
+        np.testing.assert_allclose(rings[0].component(0).direction, moving.direction)
+
+    def test_handoff_refreshes_snapshot_used_for_measurement_driven_births(self):
+        settings = dict(prob_detection=.95, birth_weight=10., birth_suppress_deg=4.)
+        leader = self.handoff_tracker(mixture((0., .8)), **settings)
+        follower = self.handoff_tracker(mixture(), **settings)
+        brewpy.utils.fusion.ReportFusion(6.).handoff_rings(
+            [[leader, follower]], [[leader.mixture(), follower.mixture()]])
+        control = self.handoff_tracker(follower.mixture(), **settings)
+        points = np.array([[0.,0.], [.1,0.], [0.,.1], [-.1,0.], [0.,-.1]])
+        for tracker in (follower, control):
+            tracker.step(points, 1., observer_lonlat=np.array([[0.,0.]]))
+        self.assert_mixture_equal(follower.mixture(), control.mixture())
+
+    def test_received_track_outside_footprint_coasts_without_missed_detection_penalty(self):
+        moving = brewpy.models.USGGIW(12., 2., np.array([1., 0., 0.]),
+                                     np.array([.001, .002]), np.eye(4)*.001, 10., np.eye(2)*.01)
+        incoming = brewpy.models.USGGIWMixture()
+        incoming.add_component(moving, .8)
+        leader = self.handoff_tracker(incoming)
+        follower = self.handoff_tracker(mixture(), prob_detection=.95,
+                                       prob_detection_out=0., fov_radius_deg=5.,
+                                       prob_survive=.997)
+        brewpy.utils.fusion.ReportFusion(6.).handoff_rings(
+            [[leader, follower]], [[incoming, mixture()]])
+        follower.step(np.empty((0, 2)), 2., observer_lonlat=np.array([[90., 0.]]))
+        posterior = follower.mixture()
+        self.assertEqual(posterior.size(), 1)
+        self.assertAlmostEqual(posterior.weight(0), .8 * .997)
+        direction, velocity = brewpy.utils.sphere.propagate(
+            moving.direction, moving.angular_velocity, 2.)
+        np.testing.assert_allclose(posterior.component(0).direction, direction, atol=1e-13)
+        np.testing.assert_allclose(posterior.component(0).angular_velocity, velocity, atol=1e-13)
+
     def test_existing_phd_types_are_the_only_estimators(self):
         self.assertFalse(hasattr(brewpy.multiObjectTrackers, "Tracker"))
         self.assertFalse(hasattr(brewpy.multiObjectTrackers, "TrajectoryTracker"))

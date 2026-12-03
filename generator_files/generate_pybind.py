@@ -5,17 +5,10 @@
 
 import re
 import argparse
+import json
 from pathlib import Path
 from dataclasses import dataclass, field as dfield
 from typing import List, Tuple
-
-# The generic emitter handles single-state accessors. Trajectory GGIW and USGGIW
-# are bound in pybind_static.cpp.in; the remaining skipped families are not exposed.
-SKIP_MODELS = {"TrajectoryTemplatePose",
-               "GGIWOrientation", "IGGIW",
-               "TrajectoryGaussian", "TrajectoryGGIW", "TrajectoryGGIWOrientation",
-               "TrajectoryIGGIW", "TrajectoryUSGGIW"}
-SKIP_FILTERS = {"TrajectoryTmEkf"}
 
 # ---------------------------------------------------------------------------
 # Annotation model + parser (reads BREW's shared @mex metadata)
@@ -32,6 +25,7 @@ class DynamicsDef:
     header: str
     args: List[Tuple[str, str]]
     fixed_state_dim: int = 0
+    binding: dict = dfield(default_factory=dict)
 
 @dataclass
 class ModelDef:
@@ -46,6 +40,7 @@ class ModelDef:
     create_mat_fields: List[Tuple[str, str]] = dfield(default_factory=list)
     create_int_fields: List[str] = dfield(default_factory=list)
     create_int_vec_fields: List[str] = dfield(default_factory=list)
+    binding: dict = dfield(default_factory=dict)
 
 @dataclass
 class FilterDef:
@@ -68,12 +63,14 @@ class RFSDef:
     has_cluster_object: bool = False
     optional_params: List[Tuple[str, str]] = dfield(default_factory=list)
     config_fields: List[str] = dfield(default_factory=list)
+    binding: dict = dfield(default_factory=dict)
 
 @dataclass
 class ClusteringDef:
     name: str
     header: str
     args: List[Tuple[str, str]]
+    binding: dict = dfield(default_factory=dict)
 
 @dataclass
 class IcpDef:
@@ -165,8 +162,6 @@ def scan_headers(root: Path):
                         int(tags.get("fixed_state_dim", "0"))))
                 elif cat == "model":
                     name = tags["name"]
-                    if name in SKIP_MODELS:
-                        continue
                     if "trajectory" in tags:
                         models_list.append(ModelDef(name, header, f"models::{name}<>", [],
                                                     is_trajectory=True, base_model=tags["trajectory"]))
@@ -182,8 +177,6 @@ def scan_headers(root: Path):
                             create_int_vec_fields=[s.strip() for s in
                                                    tags.get("create_int_vec_fields", "").split(",") if s.strip()]))
                 elif cat == "filter":
-                    if tags.get("name") in SKIP_FILTERS:
-                        continue
                     filters.append(FilterDef(tags["name"], header, tags.get("dist", ""),
                                              parse_args_str(tags.get("setters", "")),
                                              handle_setters=parse_args_str(tags.get("handle_setters", "")),
@@ -207,7 +200,27 @@ def scan_headers(root: Path):
                                             tags.get("namespace", "utils::registration"),
                                             parse_args_str(tags.get("args", "")),
                                             parse_params_str(tags.get("params", ""))))
+    metadata = {(entry['kind'], entry.get('name')): entry for entry in scan_python(root)}
+    for kind, group in [('dynamics', dynamics), ('model', models_list), ('rfs', rfs_types), ('clustering', clustering)]:
+        for definition in group:
+            definition.binding = metadata.get((kind, definition.name), {})
     return dynamics, models_list, filters, rfs_types, clustering, icp_types
+
+
+def scan_python(root):
+    entries = []
+    kinds = {'class', 'enum', 'function', 'library', 'sample_cloud', 'registration',
+             'model', 'dynamics', 'clustering', 'rfs', 'icp', 'configuration',
+             'density_fusion', 'density_extension'}
+    for path in sorted(root.rglob('*.hpp')):
+        for line in path.read_text(encoding='utf-8').splitlines():
+            if line.strip().startswith('// @python '):
+                entry = json.loads(line.split('@python ', 1)[1])
+                if entry.get('kind') not in kinds:
+                    raise ValueError(f'Unknown @python binding kind in {path}: {entry.get("kind")}')
+                entry['header'] = path.relative_to(root).as_posix()
+                entries.append(entry)
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +231,7 @@ CPP_ARG = {"int": "int", "scalar": "double", "double": "double",
            "ivec": "std::vector<int>", "fvec": "std::vector<double>"}
 
 def emit_includes(defs_headers):
-    L = ["// Auto-generated from @mex annotations by generator_files/generate_pybind.py. DO NOT EDIT.",
+    L = ["// Auto-generated from BREW header annotations. DO NOT EDIT.",
          "#include <pybind11/pybind11.h>", "#include <pybind11/stl.h>",
          "#include <pybind11/eigen.h>", "#include <pybind11/functional.h>", "#include <Eigen/Dense>",
          "#include <memory>", "#include <stdexcept>", "#include <string>",
@@ -252,7 +265,10 @@ def emit_dynamics(dynamics):
     L = ['  auto dyn = m.def_submodule("dynamics");',
          '  py::class_<dynamics::DynamicsBase<>, std::shared_ptr<dynamics::DynamicsBase<>>>(dyn, "DynamicsBase")',
          '      .def("set_impulse_model", &dynamics::DynamicsBase<>::set_impulse_model, py::arg("model"))',
-         '      .def_property_readonly("impulse_model", &dynamics::DynamicsBase<>::impulse_model, py::return_value_policy::reference_internal);']
+         '      .def_property_readonly("impulse_model", &dynamics::DynamicsBase<>::impulse_model, py::return_value_policy::reference_internal)',
+         '      .def("state_names", &dynamics::DynamicsBase<>::state_names)',
+         '      .def("is_lti", &dynamics::DynamicsBase<>::is_lti)',
+         '      .def("propagate_extent", &dynamics::DynamicsBase<>::propagate_extent);']
     for d in dynamics:
         impl = f"dynamics::{d.name}<>"
         bound = f"BrewpyDynamicsAdapter<{impl}>" if d.fixed_state_dim else impl
@@ -274,21 +290,27 @@ def emit_dynamics(dynamics):
                      f'return d.{cpp_name}(dt, Eigen::VectorXd::Zero(names.size())); }}, '
                      f'py::arg("dt"))')
         L.append(f'      .def("propagate", [](const {bound}& d, double dt, '
-                 f'const Eigen::VectorXd& x) {{ return d.propagate_state(dt, x); }}, '
-                 f'py::arg("dt"), py::arg("state"))')
-        if d.name == "ClohessyWiltshire":
-            L.append(f'      .def("acceleration", &dynamics::{d.name}<>::acceleration, '
-                     f'py::arg("state"));')
-        else:
-            L[-1] += ";"
+                 f'const Eigen::VectorXd& x, const Eigen::VectorXd& input) {{ return d.propagate_state(dt, x, input); }}, '
+                 f'py::arg("dt"), py::arg("state"), py::arg("input")=Eigen::VectorXd{{}})')
+        for method in d.binding.get('methods', []):
+            L.append(f'      .def("{method}", &{bound}::{method})')
+        L[-1] += ";"
     return "\n".join(L)
 
 def emit_clustering(clustering):
     L = ['  auto clt = m.def_submodule("utils").def_submodule("clustering");',
          '  py::class_<utils::clustering::ClusterBase, std::shared_ptr<utils::clustering::ClusterBase>>(clt, "ClusterBase");']
     for c in clustering:
-        if c.name == "MahalanobisDBSCAN":
-            continue  # derives from DBSCAN, not ClusterBase -> invalid class_<.,ClusterBase,.>
+        if c.binding.get('standalone'):
+            T = 'utils::clustering::' + c.name
+            types = ', '.join(CPP_ARG[t] for _, t in c.args)
+            args = ''.join(f', py::arg("{n}")' for n, _ in c.args)
+            L.append(f'  py::class_<{T}>(clt, "{c.name}").def(py::init<{types}>(){args})')
+            for method, params in c.binding['methods']:
+                args = ''.join(f', py::arg("{n}")' for n in params)
+                L.append(f'      .def("{method}", &{T}::{method}{args})')
+            L[-1] += ';'
+            continue
         tmap = {"vec": "std::vector<double>", "ivec": "std::vector<int>",
                 "int": "int", "scalar": "double", "double": "double"}
         types = ", ".join(tmap[t] for _, t in c.args)
@@ -302,7 +324,7 @@ def emit_clustering(clustering):
 def emit_filters(filters):
     L = ['  auto flt = m.def_submodule("filters");']
     for dist in sorted({f.dist for f in filters}):
-        L.append(f'  py::class_<filters::Filter<models::{dist}<>>>(flt, "{dist}Filter");')
+        L.append(f'  brewpy_bind_filter<models::{dist}<>>(flt, "{dist}Filter");')
     for f in filters:
         T = f"filters::{f.name}<>"
         L.append(f'  py::class_<{T}, filters::Filter<models::{f.dist}<>>>(flt, "{f.name}")')
@@ -313,12 +335,8 @@ def emit_filters(filters):
         L.append(f'      .def("set_dynamics", &{T}::set_dynamics, py::arg("dyn"))')
         for meth, arg in (("set_process_noise", "Q"), ("set_measurement_jacobian", "H"),
                           ("set_measurement_noise", "R")):
-            if f.name == "USGGIWEKF" and meth == "set_measurement_jacobian":
-                continue
             if meth == "set_measurement_jacobian":
-                L.append(f'      .def("{meth}", []({T}& f, const Eigen::MatrixXd& {arg}) '
-                         f'{{ typename {T}::MeasMatrix fixed = {arg}; f.{meth}(std::move(fixed)); }}, '
-                         f'py::arg("{arg}"))')
+                L.append(f'      .def("{meth}", &{T}::{meth}, py::arg("{arg}"))')
             else:
                 L.append(f'      .def("{meth}", []({T}& f, const Eigen::MatrixXd& {arg}) '
                          f'{{ f.{meth}({arg}); }}, py::arg("{arg}"))')
@@ -350,14 +368,14 @@ def _accessor(cpp_type, field):
 def emit_models(models_list):
     L = ['  auto mdl = m.def_submodule("models");']
     for mo in models_list:
-        if mo.is_trajectory:
-            continue                                    # trajectory models: handled in static prelude
         T = mo.cpp_type
-        if mo.name == "TemplatePose":
-            args = ', py::arg("mean"), py::arg("covariance"), py::arg("template_id"), py::arg("pos_indices"), py::arg("rotation") = Eigen::Matrix3d::Identity(), py::arg("mode_id") = 0'
-            init = (f'.def(py::init([](Eigen::VectorXd mean, Eigen::MatrixXd covariance, int template_id, '
-                    f'std::vector<int> pos_indices, Eigen::MatrixXd rotation, int mode_id) {{ return {T}(std::move(mean), '
-                    f'std::move(covariance), template_id, std::move(pos_indices), rotation, mode_id); }}){args})')
+        if mo.is_trajectory:
+            L.append(f'  brewpy_bind_trajectory<{T}, models::{mo.base_model}<>>(mdl, "{mo.name}");')
+            L.append(f'  brewpy_bind_mixture<{T}>(mdl, "{mo.name}Mixture");')
+            continue
+        if mo.binding.get('constructor'):
+            params = mo.binding['constructor']
+            init = f'.def(py::init<{", ".join(p[1] for p in params)}>(){argument_annotations(params)})'
         else:
             types = ", ".join(CPP_ARG[f.type] for f in mo.fields)
             args = "".join(f', py::arg("{f.name}")' for f in mo.fields)
@@ -371,161 +389,280 @@ def emit_models(models_list):
             L.append(f'      .def_property_readonly("{n}", [](const {T}& c) {{ return c.{n}(); }})')
         for n in mo.create_int_vec_fields:
             L.append(f'      .def_property_readonly("{n}", [](const {T}& c) {{ return c.{n}(); }})')
-        if mo.name == "TemplatePose":
-            L.append(f'      .def_property_readonly("mode_id", [](const {T}& c) {{ return c.mode_id(); }})')
-            L.append(f'      .def("mark_pca_aligned", &{T}::mark_pca_aligned)')
-            L.append(f'      .def("set_impulse_evidence", &{T}::set_impulse_evidence)')
-            L.append(f'      .def("set_impulse_branch_evidence", &{T}::set_impulse_branch_evidence)')
-            for name in ("impulse_observation", "impulse_variance", "impulse_branch",
-                         "impulse_log_zero", "impulse_log_positive"):
-                L.append(f'      .def_property_readonly("{name}", &{T}::{name})')
-            L.append(f'      .def_property("firing", &{T}::firing, &{T}::set_firing)')
+        for method in mo.binding.get('methods', []):
+            L.append(f'      .def("{method}", &{T}::{method})')
+        for name in mo.binding.get('properties', []):
+            L.append(f'      .def_property_readonly("{name}", &{T}::{name})')
+        for name, getter, setter in mo.binding.get('readwrite_methods', []):
+            L.append(f'      .def_property("{name}", &{T}::{getter}, &{T}::{setter})')
         state = "models::CategoricalIntent"
         L.append(f'      .def_property("intent", [](const {T}& d) {{ return d.template augmentation<{state}>(); }}, '
                  f'[]({T}& d, {state} state) {{ d.set_augmentation(std::move(state)); }})')
         L.append(f'      .def("clear_augmentation", &{T}::clear_augmentation)')
         L[-1] += ";"
-        # Mixture<Model>
-        MT = f"models::Mixture<{T}>"
-        L.append(f'  py::class_<{MT}>(mdl, "{mo.name}Mixture")')
-        L.append("      .def(py::init<>())")
-        L.append(f'      .def("add_component", []({MT}& mx, const {T}& c, double w) '
-                 f'{{ mx.add_component({T}(c), w); }}, py::arg("component"), py::arg("weight"))')
-        L.append(f'      .def("merge", []({MT}& mx, double threshold, double rotation) {{ mx.merge(threshold, rotation); }}, '
-                 f'py::arg("threshold"), py::arg("rotation_threshold") = 1.5707963267948966)')
-        L.append(f'      .def("size", &{MT}::size).def("__len__", &{MT}::size)')
-        L.append(f'      .def("weight", &{MT}::weight, py::arg("i"))')
-        L.append(f'      .def("component", []({MT}& mx, std::size_t i) -> {T}& '
-                 f'{{ return mx.component(i); }}, py::arg("i"), py::return_value_policy::reference_internal);')
+        L.append(f'  brewpy_bind_mixture<{T}>(mdl, "{mo.name}Mixture");')
     return "\n".join(L)
 
+
 def emit_rfs(models_list, rfs_types, filters):
-    """Bind the density specializations of the shared RFS algorithms."""
     L = []
-    dist2filters = {}
-    for f in filters:
-        if f.dist:
-            dist2filters.setdefault(f.dist, []).append(f.name)
-    rfs_models = [m for m in models_list if not m.is_trajectory]
-    for mo in rfs_models:
-        pkg = model_key(mo)
-        T = mo.cpp_type
-        MT = f"models::Mixture<{T}>"
-        FTS = dist2filters.get(mo.name, [])
-        if not FTS:
-            continue                                  # no matching filter -> tracker bound elsewhere
-        sub = f"{pkg}_mod"
+    for mo in models_list:
+        if not any(f.dist == mo.name for f in filters):
+            continue
+        T, MT = mo.cpp_type, f'models::Mixture<{mo.cpp_type}>'
+        sub = model_key(mo) + '_mod'
         L.append(f'  auto {sub} = m.def_submodule("multiObjectTrackers");')
         for r in rfs_types:
-            if r.name in ("MBM", "PMBM") or (pkg == "usggiw" and r.name not in ("PHD", "GLMB")):
-                continue  # different (Bernoulli) birth API; not needed for the constellation sim
-            RT = f"multiObjectTrackers::{r.name}<{T}>"
-            L.append(f'  py::class_<{RT}>({sub}, "{mo.name}{r.name}")')
-            L.append("      .def(py::init<>())")
-            FT = f"filters::Filter<{T}>"
+            RT, FT = f'multiObjectTrackers::{r.name}<{T}>', f'filters::Filter<{T}>'
             kwargs = ', py::kwargs kwargs' if r.config_fields else ''
             config = f', brewpy_{r.name}_config<{RT}>(kwargs)' if r.config_fields else ''
-            L.append(f'      .def(py::init([](const {FT}& f{kwargs}) '
-                     f'{{ return std::make_unique<{RT}>(f{config}); }}), py::arg("filter"))')
-            L.append(f'      .def("set_filter", []({RT}& p, const {FT}& f) '
-                     f'{{ p.set_filter(f.clone()); }}, py::arg("filter"))')
-            if "GLMB" in r.name:
-                L.append(f'      .def("set_birth_model", []({RT}& p, const {MT}& b, double pb) '
-                         f'{{ p.set_birth_model(b.clone(), pb); }}, py::arg("birth"), py::arg("p_birth"))')
-                # measurement-driven multi-target birth: one birth term (=potential labelled track)
-                # per detection, each with its own birth probability. set_birth_model only takes a
-                # single term (one multimodal track), which cannot birth several targets at once.
-                L.append(f'      .def("set_birth_terms", []({RT}& p, const std::vector<{MT}*>& mixes, '
-                         f'const std::vector<double>& pbs) {{ '
-                         f'std::vector<std::pair<std::unique_ptr<{MT}>, double>> terms; '
-                         f'for (std::size_t i = 0; i < mixes.size(); ++i) '
-                         f'terms.emplace_back(mixes[i]->clone(), i < pbs.size() ? pbs[i] : 0.1); '
-                         f'p.set_birth_terms(std::move(terms)); }}, py::arg("mixtures"), py::arg("p_births"))')
+            variable = f'{model_key(mo)}_{r.name}'
+            L.append(f'  auto {variable} = py::class_<{RT}>({sub}, "{mo.name}{r.name}")')
+            L += ['      .def(py::init<>())',
+                  f'      .def(py::init([](const {FT}& f{kwargs}) {{ return std::make_unique<{RT}>(f{config}); }}), py::arg("filter"))',
+                  f'      .def("set_filter", []({RT}& p, const {FT}& f) {{ p.set_filter(f.clone()); }}, py::arg("filter"))']
+            if r.binding['birth'] == 'terms':
+                L += [f'      .def("set_birth_model", []({RT}& p, const {MT}& b, double pb) {{ p.set_birth_model(b.clone(), pb); }}, py::arg("birth"), py::arg("p_birth"))',
+                      f'      .def("set_birth_terms", []({RT}& p, const std::vector<const {MT}*>& mixes, const std::vector<double>& probabilities) {{',
+                      '        if (mixes.size() != probabilities.size()) throw py::value_error("One probability is required per birth mixture");',
+                      f'        std::vector<std::pair<std::unique_ptr<{MT}>, double>> terms;',
+                      '        for (std::size_t i=0; i<mixes.size(); ++i) terms.emplace_back(mixes[i]->clone(), probabilities[i]);',
+                      '        p.set_birth_terms(std::move(terms)); }, py::arg("mixtures"), py::arg("p_births"))']
             else:
-                L.append(f'      .def("set_birth_model", []({RT}& p, const {MT}& b) '
-                         f'{{ p.set_birth_model(b.clone()); }}, py::arg("birth"))')
-            if r.name in ("PHD", "CPHD"):
-                # Allow callers to replace the constructor's initial intensity.
-                L.append(f'      .def("set_intensity", []({RT}& p, const {MT}& i) '
-                         f'{{ p.set_intensity(i.clone()); }}, py::arg("intensity"))')
-            if (pkg in ("ggiw", "usggiw") and r.name in ("PHD", "GLMB")) or \
-                    (pkg == "gaussian" and r.name == "GLMB"):
-                # state-dependent detection probability (observation-window / field-of-view aware):
-                # ggiw PHD onboard (per-satellite FOV) and the ground GLMB (observability field from the
-                # known satellite sub-points, so out-of-view storms coast).
-                L.append(f'      .def("set_detection_field", []({RT}& p, const Eigen::MatrixXd& field, '
-                         f'double radius, double pd_out) {{ p.set_detection_field(field, radius, pd_out); }}, '
-                         f'py::arg("field"), py::arg("radius"), py::arg("pd_out"))')
-            if pkg in ("ggiw", "usggiw") and r.name == "GLMB":
-                # ingest the fused PHD mixture as GGIW measurement components (extent + rate carried),
-                # fused via the GGIW measurement update (correct_component)
-                L.append(f'      .def("set_measurement_components", []({RT}& p, const {MT}& z) '
-                         f'{{ p.set_measurement_components(z); }}, py::arg("z"))')
-            if pkg == "usggiw" and r.name == "PHD":
-                L.append(f'      .def("set_measurement_components", []({RT}& p, const {MT}& z) '
-                         f'{{ p.set_measurement_components(z); }}, py::arg("z"))')
-            for setter, default in (("set_prob_detection", "pd"), ("set_prob_survive", "ps"),
-                                    ("set_clutter_rate", "rate"), ("set_clutter_density", "density")):
-                L.append(f'      .def("{setter}", &{RT}::{setter}, py::arg("{default}"))')
-            for pname, _, _ in r.params:
-                L.append(f'      .def("set_{pname}", &{RT}::set_{pname}, py::arg("{pname}"))')
-            for opname, _ in r.optional_params:
-                L.append(f'      .def("set_{opname}", &{RT}::set_{opname}, py::arg("{opname}"))')
+                L.append(f'      .def("set_birth_model", []({RT}& p, const {MT}& b) {{ p.set_birth_model(b.clone()); }}, py::arg("birth"))')
+            for method in r.init_methods:
+                L.append(f'      .def("{method}", []({RT}& p, const {MT}& mix) {{ p.{method}(mix.clone()); }})')
+            for setter in ['prob_detection','prob_survive','clutter_rate','clutter_density','max_history'] + [x[0] for x in r.params + r.optional_params]:
+                L.append(f'      .def("set_{setter}", &{RT}::set_{setter}, py::arg("{setter}"))')
             if r.has_cluster_object:
-                L.append(f'      .def("set_cluster_object", &{RT}::set_cluster_object, py::arg("obj"))')
-            L.append(f'      .def("predict", &{RT}::predict, py::arg("timestep"), py::arg("dt"))')
-            L.append(f'      .def("correct", &{RT}::correct, py::arg("measurements"))')
-            L.append(f'      .def("cleanup", &{RT}::cleanup)')
+                L.append(f'      .def("set_cluster_object", &{RT}::set_cluster_object)')
+            if r.has_birth_weights:
+                L.append(f'      .def("set_birth_weights", &{RT}::set_birth_weights)')
             if r.has_cardinality:
                 L.append(f'      .def("estimated_cardinality", &{RT}::estimated_cardinality)')
             if r.has_track_histories:
                 L.append(f'      .def("track_histories", &{RT}::track_histories)')
-            L.append(f'      .def("latest", []({RT}& p) {{ return brewpy_latest<{RT}, {MT}>(p); }});')
-            L.append(f'  {sub}.def("{r.name}", [](const {FT}& filter{kwargs}) {{ return std::make_unique<{RT}>(filter{config}); }}, py::arg("filter"));')
-    return "\n".join(L)
+            L += [f'      .def("predict", &{RT}::predict, py::arg("timestep"), py::arg("dt"))',
+                  f'      .def("correct", &{RT}::correct, py::arg("measurements"))',
+                  f'      .def("cleanup", &{RT}::cleanup)',
+                  f'      .def("latest", []({RT}& p) {{ return brewpy_latest<{RT}, {MT}>(p); }});',
+                  f'  brewpy_rfs_operations<{RT}, {T}>({variable});',
+                  f'  {sub}.def("{r.name}", [](const {FT}& filter{kwargs}) {{ return std::make_unique<{RT}>(filter{config}); }}, py::arg("filter"));']
+    return '\n'.join(L)
+
+
+def module_expression(namespace):
+    return 'm' + ''.join(f'.def_submodule("{part}")' for part in namespace.split('.'))
+
+
+def argument_annotations(params):
+    return ''.join(f', py::arg("{p[0]}")' + (f' = {p[2]}' if len(p) > 2 else '') for p in params)
+
+
+def emit_python(entries, phase):
+    L = []
+    for index, e in enumerate(entries):
+        if e.get('phase', 'late') != phase:
+            continue
+        kind = e['kind']
+        if kind not in {'class','enum','function','library','sample_cloud','registration'}:
+            continue
+        module = 'extra_' + str(index)
+        L += ['  {', f'  auto {module} = {module_expression(e.get("namespace", "models"))};']
+        if kind == 'class':
+            T = e['type']
+            holder = (f', {e["base"]}' if e.get('base') else '') + (f', std::shared_ptr<{T}>' if e.get('shared') else '')
+            L.append(f'  py::class_<{T}{holder}>({module}, "{e["name"]}")')
+            for params in e.get('constructors', []):
+                L.append(f'      .def(py::init<{", ".join(p[1] for p in params)}>(){argument_annotations(params)})')
+            if e.get('field_constructor'):
+                params = e['field_constructor']
+                L.append(f'      .def(py::init([]({", ".join(p[1]+" "+p[0] for p in params)}) {{ auto result = std::make_shared<{T}>();')
+                L.extend(f'        result->{p[0]} = {p[0]};' for p in params)
+                if e.get('validate'): L.append('        result->validate();')
+                L.append(f'        return result; }}){argument_annotations(params)})')
+            if e.get('kwargs'):
+                L += [f'      .def(py::init([](py::kwargs kwargs) {{ {T} config;',
+                      '        for (auto item : kwargs) { const auto name = py::cast<std::string>(item.first);']
+                for i, field in enumerate(e.get('fields', [])):
+                    L.append(f'          {"else " if i else ""}if (name == "{field}") config.{field} = py::cast<decltype(config.{field})>(item.second);')
+                L += [f'          else throw py::type_error("Unknown {e["name"]} setting: " + name);', '        } return config; }))',
+                      f'      .def("__copy__", [](const {T}& c) {{ return c; }})',
+                      f'      .def("__deepcopy__", [](const {T}& c, py::dict) {{ return c; }})']
+            for field in e.get('fields', []): L.append(f'      .def_readwrite("{field}", &{T}::{field})')
+            for field in e.get('readonly', []): L.append(f'      .def_readonly("{field}", &{T}::{field})')
+            for prop in e.get('properties', []): L.append(f'      .def_property_readonly("{prop}", [](const {T}& c) {{ return c.{prop}(); }})')
+            for method in e.get('methods', []): L.append(f'      .def("{method}", &{T}::{method})')
+            for method, params in e.get('method_args', []):
+                L.append(f'      .def("{method}", &{T}::{method}{argument_annotations(params)})')
+            L[-1] += ';'
+        elif kind == 'enum':
+            L.append(f'  py::enum_<{e["type"]}>({module}, "{e["name"]}")')
+            L.extend(f'      .value("{name}", {e["type"]}::{name})' for name in e['values'])
+            L[-1] += ';'
+        elif kind == 'function':
+            params = e['params']; function = e.get('function', e['namespace'].replace('.', '::') + '::' + e['name'])
+            arguments = ', '.join(p[0] for p in params)
+            result = f'return {function}({arguments});'
+            if e.get('output'):
+                output = e['output']
+                result = f'{output[1]} output; auto result = {function}({arguments}, output); return py::make_tuple(result, output);'
+            if e.get('return_fields'):
+                fields = ', '.join('result.'+name for name in e['return_fields'])
+                result = f'auto result = {function}({arguments}); return py::make_tuple({fields});'
+            L.append(f'  {module}.def("{e["name"]}", []({", ".join(p[1]+" "+p[0] for p in params)}) {{ {result} }}{argument_annotations(params)});')
+        elif kind == 'library':
+            T, cloud = e['type'], e['cloud']
+            L += [f'  py::class_<{T}, std::shared_ptr<{T}>>({module}, "{e["name"]}")',
+                  '      .def(py::init<>())',
+                  f'      .def("add", []({T}& library, const Eigen::MatrixXd& points) {{ return library.add({cloud}(points)); }}, py::arg("points"))',
+                  f'      .def("add", []({T}& library, const Eigen::MatrixXd& points, const Eigen::MatrixXd& normals) {{ return library.add({cloud}(points, normals)); }}, py::arg("points"), py::arg("normals"))',
+                  f'      .def("add", []({T}& library, std::shared_ptr<{cloud}> cloud, const Eigen::Matrix3d& axes, const Eigen::Vector3d& centroid) {{ return library.add(std::move(cloud), axes, centroid); }}, py::arg("cloud"), py::arg("axes"), py::arg("centroid"))',
+                  f'      .def("get", &{T}::get).def("size", &{T}::size)',
+                  f'      .def("get_pca_axes", &{T}::get_pca_axes).def("get_pca_centroid", &{T}::get_pca_centroid);']
+        elif kind == 'sample_cloud':
+            L.append(f'  {module}.def("{e["name"]}", [](const Eigen::MatrixXd& points, int count) {{ return Eigen::MatrixXd({e["function"]}({e["type"]}(points), count).points()); }}, py::arg("points"), py::arg("count"));')
+        elif kind == 'registration':
+            T = e['base']
+            L += [f'  py::class_<{T}, std::shared_ptr<{T}>>({module}, "{e["name"]}")',
+                  f'      .def("set_params", &{T}::set_params)',
+                  f'      .def("params", &{T}::params)',
+                  f'      .def("align", &{T}::align, py::arg("source"), py::arg("target"), py::arg("R_init")=Eigen::Matrix3d::Identity(), py::arg("t_init")=Eigen::Vector3d::Zero())',
+                  f'      .def("log_likelihood", &{T}::log_likelihood);']
+        L.append('  }')
+    return '\n'.join(L)
+
+
+def emit_icp(definitions, entries):
+    config = next(e for e in entries if e['kind']=='registration')
+    base, params_type, cloud = config['base'], config['params'], config['cloud']
+    L = [f'  auto registration = {module_expression(config["namespace"])};']
+    for d in definitions:
+        T=d.namespace+'::'+d.name
+        L.append(f'  py::class_<{T}, {base}, std::shared_ptr<{T}>>(registration, "{d.name}")')
+        if d.args:
+            # Shared annotation conversion policies: clone an interface and wrap a matrix cloud.
+            declarations, expressions, args = [], [], ''
+            for name, policy in d.args:
+                if policy.startswith('clone:'):
+                    declarations.append(f'std::shared_ptr<{d.namespace}::{policy.split(":")[1]}> {name}')
+                    expressions.append(name+'->clone()')
+                elif policy == 'mat_pc':
+                    declarations.append(f'const Eigen::MatrixXd& {name}')
+                    expressions.append(f'{cloud}({name})')
+                else: raise ValueError(f'Unknown constructor conversion: {policy}')
+                args += f', py::arg("{name}")'
+            L.append(f'      .def(py::init([]({", ".join(declarations)}) {{ return std::make_shared<{T}>({", ".join(expressions)}); }}){args})')
+        else: L.append('      .def(py::init<>())')
+        params=[[n,CPP_ARG.get(t,t),v] for n,t,v in d.params]
+        declarations=', '.join(p[1]+' '+p[0] for p in params)
+        assignments=' '.join(f'config.{p[0]}={p[0]};' for p in params)
+        L.append(f'      .def("set_params", []({T}& obj, {declarations}) {{ {params_type} config; {assignments} obj.set_params(config); }}{argument_annotations(params)})')
+        extra = next((e for e in entries if e['kind']=='icp' and e['name']==d.name), {})
+        for method in extra.get('methods', []):
+            L.append(f'      .def("{method}", &{T}::{method})')
+        for method in extra.get('static_methods', []):
+            L.append(f'      .def_static("{method}", &{T}::{method})')
+        L[-1] += ';'
+    return '\n'.join(L)
 
 
 def generate(brew_root: Path) -> str:
-    inc = brew_root / "include"
-    dynamics, models_list, filters, rfs_types, clustering, icp_types = scan_headers(inc)
-    headers = set()
-    for grp in (dynamics, models_list, filters, rfs_types, clustering, icp_types):
-        for d in grp:
-            headers.add(d.header)
-    for mo in models_list:
-        headers.add(f"brew/models/merge/{model_key(mo)}.hpp")
-    headers.update(["brew/models/mixture.hpp", "brew/dynamics/dynamics_base.hpp",
-                    "brew/utils/clustering/cluster_base.hpp", "brew/filters/filter_base.hpp"])
+    """Deterministic aggregate used by annotation tests and source inspection."""
+    files = generate_sources(brew_root)
+    return "\n".join(files.values())
 
-    static = (Path(__file__).parent / "pybind_static.cpp.in").read_text(encoding="utf-8")
-    intent_bindings = [f'  brewpy_bind_categorical_intent<{mo.cpp_type}>(m, "{mo.name}");'
-                       for mo in models_list if not mo.is_trajectory and mo.name != "TemplatePose"
-                       and any(f.dist == mo.name for f in filters)]
-    body = [emit_includes(headers), emit_config_parsers([*filters, *rfs_types]), static,
-            "PYBIND11_MODULE(_brewpy, m) {",
-            '  m.doc() = "BREW RFS tracking (pybind11), auto-generated from @mex annotations.";',
-            "  brewpy_augmentation_bindings(m);",
-            emit_models(models_list), emit_dynamics(dynamics), emit_clustering(clustering),
-            emit_filters(filters), emit_rfs(models_list, rfs_types, filters),
-            *intent_bindings, "  brewpy_static_extra(m);", "}", ""]
-    counts = (f"// generated: {len(dynamics)} dynamics, {len(models_list)} models, "
-              f"{len(filters)} filters, {len(rfs_types)} rfs, {len(clustering)} clustering, "
-              f"{len(icp_types)} icp")
-    return counts + "\n" + "\n".join(body)
+
+def generate_sources(brew_root: Path):
+    """Separate template instantiations so coverage does not exhaust compiler memory."""
+    dynamics, models, filters, rfs, clustering, icp = scan_headers(brew_root / "include")
+    metadata = scan_python(brew_root / "include")
+    headers = {d.header for group in (dynamics, models, filters, rfs, clustering, icp) for d in group}
+    headers.update(e["header"] for e in metadata)
+    headers.update(f"brew/models/merge/{model_key(model)}.hpp" for model in models)
+    common = emit_includes(headers) + '\n' + emit_config_parsers([*filters, *rfs])
+    common += '\n' + (Path(__file__).parent / "pybind_static.cpp.in").read_text(encoding="utf-8")
+    files = {"bindings_common.hpp": '#pragma once\n' + common}
+    declarations, model_calls, rfs_calls = [], [], []
+    for model in sorted(models, key=lambda m: m.is_trajectory):
+        name = model_key(model)
+        matched = [f for f in filters if f.dist == model.name]
+        function = f'brewpy_model_{name}'
+        declarations.append(f'void {function}(py::module_&);')
+        model_calls.append(f'  {function}(m);')
+        content = ['#include "bindings_common.hpp"']
+        fusion = next((e for e in metadata if e['kind']=='density_fusion' and e['model']==model.name), None)
+        has_gci = fusion is not None
+        gci_header = fusion['header'] if fusion else '' 
+        if has_gci:
+            content.append(f'#include "{gci_header}"')
+        content += [f'void {function}(py::module_& m) {{', emit_models([model]), emit_filters(matched),
+                    f'  brewpy_mixture_operations<{model.cpp_type}>(m, "{model.name}");']
+        for extension in (e for e in metadata if e['kind']=='density_extension'):
+            content.append(f'  {extension["binder"]}<{model.cpp_type}>(m, "{model.name}");')
+        if model.binding.get('record_adapter'):
+            content.append(f'  brewpy_bind_records<{model.cpp_type}>(m);')
+        if has_gci:
+            content += [f'  using Mix = models::Mixture<{model.cpp_type}>;',
+                        '  auto fusion = m.def_submodule("utils").def_submodule("fusion");',
+                        f'  fusion.def("{fusion["name"]}", [](const std::vector<const Mix*>& sources, std::vector<double> weights, double threshold) {{',
+                        f'    return std::make_unique<Mix>({fusion["function"]}(sources, std::move(weights), threshold));',
+                        '  }, py::arg("sources"), py::arg("weights")=std::vector<double>{}, py::arg("prune_threshold")=0.);']
+        content.append('}')
+        files[f'bindings_model_{name}.cpp'] = '\n'.join(content) + '\n'
+        if matched:
+            function = f'brewpy_rfs_{name}'
+            declarations.append(f'void {function}(py::module_&);')
+            rfs_calls.append(f'  {function}(m);')
+            files[f'bindings_rfs_{name}.cpp'] = '\n'.join([
+                '#include "bindings_common.hpp"', f'void {function}(py::module_& m) {{',
+                emit_rfs([model], rfs, matched), '}']) + '\n'
+    files['bindings_generated.cpp'] = '\n'.join([
+        '#include "bindings_common.hpp"', *declarations, 'PYBIND11_MODULE(_brewpy, m) {',
+        emit_python(metadata, 'early'), emit_dynamics(dynamics), emit_clustering(clustering),
+        *model_calls, *rfs_calls, emit_python(metadata, 'late'), emit_icp(icp, metadata),
+        '  brewpy_bind_configuration(m);', '}']) + '\n'
+    configuration = next(e for e in metadata if e['kind']=='configuration')
+    files['configuration_types.hpp'] = '\n'.join([
+        '#pragma once', *[f'#include "{h}"' for h in sorted(headers)],
+        'namespace brewpy_configuration {', 'using namespace brew;',
+        *[f'using {name} = {value};' for name, value in configuration['types'].items()],
+        f'inline constexpr const char* fusion_name = "{configuration["fusion_name"]}";', '}']) + '\n'
+    files['binding_coverage.json'] = json.dumps({
+        'models': [m.name for m in models], 'filters': [f.name for f in filters],
+        'dynamics': [d.name for d in dynamics], 'rfs': [r.name for r in rfs],
+        'clustering': [c.name for c in clustering],
+        'functions': [e['namespace']+'.'+e['name'] for e in metadata if e['kind'] in ('function', 'sample_cloud')],
+        'classes': [e['namespace']+'.'+e['name'] for e in metadata if e['kind'] in ('class', 'enum', 'registration', 'library')],
+        'precision': 'double', 'storage': 'dynamic; native fixed-state dynamics adapted',
+        'plotting': 'Python; optional native plotting excluded',
+    }, indent=2) + '\n'
+    return files
 
 
 def _main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--brew", default=str(Path(__file__).resolve().parent.parent / "brew"))
     ap.add_argument("--out", default=None)
+    ap.add_argument("--split", action="store_true", help="Compatibility flag; output is always split by density")
     a = ap.parse_args()
     brew_root = Path(a.brew).resolve()
-    code = generate(brew_root)
     out = Path(a.out) if a.out else (Path(__file__).resolve().parent.parent / "build" / "bindings_generated.cpp")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(code, encoding="utf-8")
-    print(f"[gen] wrote {out}")
-    print(code.splitlines()[0])
+    files = generate_sources(brew_root)
+    # Remove only this generator's previous outputs, never unrelated build files.
+    manifest = out.parent / 'binding_sources.json'
+    previous = json.loads(manifest.read_text()) if manifest.exists() else []
+    for filename in set(previous) - set(files):
+        path = out.parent / filename
+        if path.parent == out.parent and path.is_file():
+            path.unlink()
+    for filename, code in files.items():
+        path = out.parent / filename
+        if not path.exists() or path.read_text(encoding="utf-8") != code:
+            path.write_text(code, encoding="utf-8")
+    manifest.write_text(json.dumps(list(files)), encoding="utf-8")
+    print(f"[gen] generated {len(files)} files in {out.parent}")
 
 
 if __name__ == "__main__":

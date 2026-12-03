@@ -1,38 +1,7 @@
 #include "brew/filters/intent_estimator.hpp"
-// Static prelude for the auto-generated brewpy module: the `latest` helper used by every RFS
-// tracker, plus brewpy_static_extra() which hand-binds fusion and template-matching helpers.
-#include "brew/utils/fusion/ggiw_gci.hpp"
-#include "brew/utils/fusion/usggiw_gci.hpp"
-#include "brew/utils/fusion/iggiw_gci.hpp"
-#include "brew/models/trajectory_ggiw.hpp"
-#include "brew/models/merge/trajectory_ggiw.hpp"
-#include "brew/filters/trajectory_ggiw_ekf.hpp"
-#include "brew/multiObjectTrackers/phd.hpp"
-#include "brew/models/trajectory_usggiw.hpp"
-#include "brew/models/merge/trajectory_usggiw.hpp"
-#include "brew/filters/trajectory_usggiw_ekf.hpp"
-#include "brew/multiObjectTrackers/phd.hpp"
-#include "brew/utils/registration/icp_base.hpp"
-#include "brew/utils/registration/pca_icp.hpp"
-#include "brew/utils/registration/point_cloud.hpp"
-#include "brew/utils/registration/point_to_plane_icp.hpp"
-#include "brew/utils/registration/point_to_point_icp.hpp"
-#include "brew/utils/registration/template_library.hpp"
-#include "brew/utils/measurement_sampling/measurement_sampling.hpp"
+// Shared ownership/conversion policies. Header annotations select concrete types.
 #include "brew/utils/fusion/arithmetic_average.hpp"
-
-#include "brew/models/pointing_firing_model.hpp"
 #include "brew/filters/intent_filter.hpp"
-
-// All instantiated density families use the same augmentation and wrapper API.
-static void brewpy_augmentation_bindings(py::module_& m) {
-  auto module = m.def_submodule("models");
-  using State = models::CategoricalIntent;
-  py::class_<State>(module, "CategoricalIntent")
-      .def(py::init<>())
-      .def_readwrite("objectives", &State::objectives)
-      .def_readwrite("probabilities", &State::probabilities);
-}
 
 template<class Dist, class Estimator>
 static void brewpy_bind_intent_filter(py::module_& m, const std::string& name) {
@@ -90,9 +59,9 @@ static void brewpy_bind_categorical_intent(py::module_& m, const std::string& na
 }
 
 // Convert saved journal records at the binding boundary. Inference stays in BREW.
-static models::TemplatePose<> brewpy_pose_record(const py::handle& value,
+template<class Pose>
+static Pose brewpy_pose_record(const py::handle& value,
                                                   const std::vector<std::string>& objectives) {
-  using Pose = models::TemplatePose<>;
   if (py::isinstance<Pose>(value)) return py::cast<Pose>(value);
   Pose pose(py::cast<Eigen::VectorXd>(value.attr("mean")),
             py::cast<Eigen::MatrixXd>(value.attr("covariance")),
@@ -121,88 +90,19 @@ static models::TemplatePose<> brewpy_pose_record(const py::handle& value,
   return pose;
 }
 
-static void brewpy_intent_bindings(py::module_& m) {
-  using Estimator = filters::IntentEstimator<models::TemplatePose<>>;
-  using Pose = models::TemplatePose<>;
-  using State = models::FiringEstimate;
-  using Behavior = models::PredictiveBehaviorModel<models::TemplatePose<>>;
-  using PointingFiring = models::PointingFiringModel;
-  using Pointing = models::PointingRule;
-  brewpy_bind_categorical_intent<models::TemplatePose<>>(m, "TemplatePose");
-  auto module = m.def_submodule("models");
-  using Impulse = models::ImpulsePrior;
-  py::class_<Impulse>(module, "ImpulsePrior")
-      .def(py::init<double, double>(), py::arg("maximum"), py::arg("probability"))
-      .def_readonly("maximum", &Impulse::maximum)
-      .def_readonly("probability", &Impulse::probability);
-  auto motion = m.def_submodule("dynamics");
-  py::class_<dynamics::ImpulseModel>(motion, "ImpulseModel")
-      .def(py::init<const Impulse&, Eigen::VectorXd, std::vector<int>, bool>(),
-           py::arg("prior"), py::arg("axis") = Eigen::Vector3d::UnitX(),
-           py::arg("velocity_indices") = std::vector<int>{3, 4, 5}, py::arg("body_frame") = false)
-      .def_property_readonly("prior", &dynamics::ImpulseModel::prior, py::return_value_policy::reference_internal)
-      .def_property_readonly("axis", &dynamics::ImpulseModel::axis)
-      .def_property_readonly("velocity_indices", &dynamics::ImpulseModel::velocity_indices)
-      .def_property_readonly("body_frame", &dynamics::ImpulseModel::body_frame);
-  py::enum_<Pointing>(module, "PointingRule")
-      .value("Fixed", Pointing::Fixed)
-      .value("Radial", Pointing::Radial)
-      .value("Tangential", Pointing::Tangential);
-  // No trampoline: behavior inference must remain native, without Python callbacks.
-  py::class_<PointingFiring, Behavior, std::shared_ptr<PointingFiring>>(module, "PointingFiringModel")
-      .def(py::init<Pointing, const Impulse&, Eigen::Vector3d, double, std::optional<double>,
-                    double, double, double, bool, bool>(),
-          py::arg("pointing"), py::arg("impulse"),
-          py::arg("axis") = Eigen::Vector3d::UnitX(), py::arg("radial_sign") = 1.0,
-          py::arg("firing_probability") = py::none(), py::arg("attitude_sigma") = 4.5 * M_PI / 180.0,
-          py::arg("gain_max") = 0.00575, py::arg("holding_probability") = 0.2,
-          py::arg("use_direction") = true, py::arg("use_impulse") = true)
-      .def(py::init([](Pointing pointing, const Eigen::Vector3d& axis, double radial_sign,
-                      double firing_probability, double sigma, double gain, double holding,
-                      double maximum, bool direction, bool impulse) {
-        auto model = std::make_shared<PointingFiring>();
-        model->pointing = pointing; model->axis = axis; model->radial_sign = radial_sign;
-        model->firing_probability = firing_probability; model->attitude_sigma = sigma;
-        model->gain_max = gain; model->holding_probability = holding; model->impulse_max = maximum;
-        model->use_direction = direction; model->use_impulse = impulse;
-        model->validate(); return model;
-      }), py::arg("pointing"),
-          py::arg("axis") = Eigen::Vector3d::UnitX(), py::arg("radial_sign") = 1.0,
-          py::arg("firing_probability") = 0.0, py::arg("attitude_sigma") = 4.5 * M_PI / 180.0,
-          py::arg("gain_max") = 0.00575, py::arg("holding_probability") = 0.2,
-          py::arg("impulse_max") = 0.04, py::arg("use_direction") = true, py::arg("use_impulse") = true)
-      .def_readonly("pointing", &PointingFiring::pointing)
-      .def_readonly("axis", &PointingFiring::axis)
-      .def_readonly("radial_sign", &PointingFiring::radial_sign)
-      .def_readonly("firing_probability", &PointingFiring::firing_probability)
-      .def_readonly("attitude_sigma", &PointingFiring::attitude_sigma)
-      .def_readonly("gain_max", &PointingFiring::gain_max)
-      .def_readonly("holding_probability", &PointingFiring::holding_probability)
-      .def_readonly("impulse_max", &PointingFiring::impulse_max)
-      .def_readonly("use_direction", &PointingFiring::use_direction)
-      .def_readonly("use_impulse", &PointingFiring::use_impulse)
-      .def("boresight", &PointingFiring::boresight, py::arg("position"))
-      .def("branch_log_likelihoods", &PointingFiring::branch_log_likelihoods,
-           py::arg("current"), py::arg("previous") = nullptr, py::arg("dt") = 30.0)
-      .def("impulse_log_likelihood", &PointingFiring::impulse_log_likelihood,
-           py::arg("magnitude"), py::arg("variance"), py::arg("branch_evidence") = py::none());
-  py::class_<State>(module, "FiringEstimate")
-      .def(py::init<>())
-      .def_readwrite("impulse_probability", &State::impulse_probability)
-      .def_readwrite("impulse_magnitude", &State::impulse_magnitude)
-      .def_readwrite("impulse_std", &State::impulse_std)
-      .def_readwrite("impulse_lower", &State::impulse_lower)
-      .def_readwrite("impulse_upper", &State::impulse_upper);
-  auto filters_module = m.def_submodule("filters");
-  py::reinterpret_borrow<py::class_<Estimator>>(filters_module.attr("TemplatePoseIntentEstimator"))
+template<class Pose>
+static void brewpy_bind_records(py::module_& m) {
+  using Estimator = filters::IntentEstimator<Pose>;
+
+  py::reinterpret_borrow<py::class_<Estimator>>(py::type::of<Estimator>())
       .def("posterior_history", [](const Estimator& e, const py::iterable& records) {
         std::vector<Pose> poses;
-        for (const auto record : records) poses.push_back(brewpy_pose_record(record, e.objectives()));
+        for (const auto record : records) poses.push_back(brewpy_pose_record<Pose>(record, e.objectives()));
         return e.posterior_history(poses);
       })
-      .def("correct", [](const Estimator& e, models::TemplatePose<>& current, py::object previous,
+      .def("correct", [](const Estimator& e, Pose& current, py::object previous,
                          bool continuous) {
-        auto old = previous.is_none() ? std::optional<Pose>{} : brewpy_pose_record(previous, e.objectives());
+        auto old = previous.is_none() ? std::optional<Pose>{} : brewpy_pose_record<Pose>(previous, e.objectives());
         e.correct(current, old ? &*old : nullptr, continuous);
       }, py::arg("current"), py::arg("previous") = py::none(), py::arg("continuous_observation") = true);
 
@@ -282,262 +182,137 @@ static std::unique_ptr<Mix> brewpy_latest(const Filt& f) {
   return f.extracted_mixtures().back()->clone();
 }
 
-template <typename GG, typename US, typename IG>
-static void brewpy_bind_fusion(py::module_& module) {
-  using GGMix = models::Mixture<GG>;
-  using USMix = models::Mixture<US>;
-  using IGMix = models::Mixture<IG>;
-  module.def("gci", [](const std::vector<GGMix*>& mx, std::vector<double> w, double pt) {
-                 std::vector<const GGMix*> s(mx.begin(), mx.end());
-                 return std::make_unique<GGMix>(utils::fusion::gci(s, std::move(w), pt));
-               }, py::arg("sources"), py::arg("weights") = std::vector<double>{},
-               py::arg("prune_threshold") = 0.0);
-  module.def("arithmetic_average", [](const std::vector<GGMix*>& mx, std::vector<double> w) {
-                 std::vector<const GGMix*> s(mx.begin(), mx.end());
-                 return std::make_unique<GGMix>(utils::fusion::arithmetic_average<GG>(s, std::move(w)));
-               }, py::arg("sources"), py::arg("weights") = std::vector<double>{});
-  module.def("gci", [](const std::vector<USMix*>& mx, std::vector<double> w, double pt) {
-                  std::vector<const USMix*> s(mx.begin(), mx.end());
-                  return std::make_unique<USMix>(utils::fusion::gci(s, std::move(w), pt));
-                }, py::arg("sources"), py::arg("weights") = std::vector<double>{},
-                py::arg("prune_threshold") = 0.0);
-  module.def("gci", [](const std::vector<IGMix*>& mx, std::vector<double> w, double pt) {
-                  std::vector<const IGMix*> s(mx.begin(), mx.end());
-                  return std::make_unique<IGMix>(utils::fusion::gci(s, std::move(w), pt));
-                }, py::arg("sources"), py::arg("weights") = std::vector<double>{},
-                py::arg("prune_threshold") = 0.0);
-  module.def("arithmetic_average", [](const std::vector<IGMix*>& mx, std::vector<double> w) {
-                  std::vector<const IGMix*> s(mx.begin(), mx.end());
-                  return std::make_unique<IGMix>(utils::fusion::arithmetic_average<IG>(s, std::move(w)));
-                }, py::arg("sources"), py::arg("weights") = std::vector<double>{});
+
+template<class Dist>
+static void brewpy_bind_filter(py::module_& module, const char* name) {
+  using Filter = filters::Filter<Dist>;
+  using Result = typename Filter::CorrectionResult;
+  py::class_<Result>(module, (std::string(name)+"Correction").c_str())
+      .def_readonly("distribution", &Result::distribution)
+      .def_readonly("likelihood", &Result::likelihood);
+  py::class_<Filter>(module, name)
+      .def("predict", &Filter::predict, py::arg("dt"), py::arg("density"))
+      .def("correct", &Filter::correct, py::arg("measurement"), py::arg("predicted"))
+      .def("correct_with_log", &Filter::correct_with_log, py::arg("measurement"), py::arg("predicted"))
+      .def("gate", &Filter::gate, py::arg("measurement"), py::arg("predicted"))
+      .def("correct_report", &Filter::correct_report, py::arg("report"), py::arg("predicted"))
+      .def("gate_report", &Filter::gate_report, py::arg("report"), py::arg("predicted"))
+      .def("set_measurement_function", &Filter::set_measurement_function)
+      .def("set_measurement_jacobian", &Filter::set_measurement_jacobian)
+      .def("estimate_measurement", &Filter::estimate_measurement)
+      .def("get_measurement_matrix", &Filter::get_measurement_matrix)
+      .def_property_readonly("process_noise", [](const Filter& f) { return Eigen::MatrixXd(f.process_noise()); })
+      .def_property_readonly("measurement_noise", [](const Filter& f) { return Eigen::MatrixXd(f.measurement_noise()); });
 }
 
-// Trajectory GGIW-PHD: the generic generator skips trajectory models (their stacked-window accessors
-// don't fit the single-state binder), so bind exactly what the ground station needs by hand -- the
-// TrajectoryGGIW model + mixture, its EKF, and the
-// trajectory_ggiw PHD (with the observability field + set_measurement_components).
-static void brewpy_bind_trajectory_ggiw(py::module_& m) {
-  using GG   = models::GGIW<>;
-  using TG   = models::TrajectoryGGIW<>;
-  using TGMix = models::Mixture<TG>;
-  using GGMix = models::Mixture<GG>;
-  using EKF  = filters::TrajectoryGGIWEKF<>;
-  using TPHD = brew::multiObjectTrackers::PHD<models::TrajectoryGGIW<double, Eigen::Dynamic, Eigen::Dynamic>, Eigen::Dynamic>;
+template<class RFS, class Dist>
+static void brewpy_rfs_operations(py::class_<RFS>& cls) {
+  using Mix = models::Mixture<Dist>;
+  using ReportMix = models::Mixture<typename filters::Filter<Dist>::Report>;
+  if constexpr (requires(RFS& p, const Mix& mix) { p.set_posterior(mix); })
+    cls.def("set_posterior", &RFS::set_posterior);
+  if constexpr (requires(RFS& p) { p.expected_cardinality(); })
+    cls.def("expected_cardinality", &RFS::expected_cardinality);
+  if constexpr (requires(RFS& p) { p.extracted_cardinality(); })
+    cls.def("extracted_cardinality", &RFS::extracted_cardinality);
+  if constexpr (requires(RFS& p, const ReportMix& mix) { p.set_measurement_components(mix); })
+    cls.def("set_measurement_components", &RFS::set_measurement_components);
+  if constexpr (requires(RFS& p, Eigen::MatrixXd field) { p.set_detection_field(field, 1., 0.); })
+    cls.def("set_detection_field", &RFS::set_detection_field);
+  if constexpr (requires(RFS& p, Eigen::MatrixXd field) { p.set_grouped_detection_field(field, std::vector<int>{}, 1., 0.); })
+    cls.def("set_grouped_detection_field", &RFS::set_grouped_detection_field);
+  if constexpr (requires(RFS& p, Eigen::VectorXd v) { p.set_cardinality(v); })
+    cls.def("set_cardinality", &RFS::set_cardinality)
+       .def("set_birth_cardinality", &RFS::set_birth_cardinality)
+       .def("cardinality", &RFS::cardinality)
+       .def("map_cardinality", &RFS::map_cardinality)
+       .def("cardinality_history", &RFS::cardinality_history);
+  if constexpr (requires(RFS& p) { p.poisson_intensity(); })
+    cls.def("poisson_intensity", [](const RFS& p) { return p.poisson_intensity().clone(); });
+}
 
-  auto mdl = m.def_submodule("models");
-  py::class_<TG>(mdl, "TrajectoryGGIW")
-      .def(py::init([](int state_dim, const GG& initial, int max_window) {
-             return TG(state_dim, initial, max_window);
-           }), py::arg("state_dim"), py::arg("initial"), py::arg("max_window") = 5)
-      .def_property("intent", [](const TG& d) { return d.template augmentation<models::CategoricalIntent>(); },
-                    [](TG& d, models::CategoricalIntent state) { d.set_augmentation(std::move(state)); })
-      .def("current", [](const TG& t) { return t.current(); })   // latest GGIW state (pos, extent, rate)
-      .def("state_history_means", [](const TG& t) { return Eigen::MatrixXd(t.state_history_means()); })
-      .def("window_size", &TG::window_size);
-  py::class_<TGMix>(mdl, "TrajectoryGGIWMixture")
+template<class Dist>
+static void brewpy_bind_bernoulli(py::module_& m, const std::string& name) {
+  using B = models::Bernoulli<Dist>;
+  auto module = m.def_submodule("models");
+  py::class_<B>(module, (name+"Bernoulli").c_str())
+      .def(py::init([](double probability, const Dist& density, int id) {
+        return std::make_unique<B>(probability, density.clone_typed(), id);
+      }), py::arg("existence_probability"), py::arg("density"), py::arg("id")=-1)
+      .def("clone", &B::clone)
+      .def_property("existence_probability", &B::existence_probability, &B::set_existence_probability)
+      .def_property("id", &B::id, &B::set_id)
+      .def_property("distribution", [](B& b) -> Dist& { return b.distribution(); },
+                    [](B& b, const Dist& d) { b.set_distribution(d.clone_typed()); },
+                    py::return_value_policy::reference_internal);
+}
+
+template<class Dist>
+static void brewpy_bind_mixture(py::module_& module, const char* name) {
+  using Mix = models::Mixture<Dist>;
+  py::class_<Mix>(module, name)
       .def(py::init<>())
-      .def("add_component", [](TGMix& mx, const TG& c, double w) { mx.add_component(TG(c), w); },
+      .def("add_component", [](Mix& mix, const Dist& d, double w) { mix.add_component(d, w); },
            py::arg("component"), py::arg("weight"))
-      .def("size", &TGMix::size).def("__len__", &TGMix::size)
-      .def("weight", &TGMix::weight, py::arg("i"))
-      .def("component", [](TGMix& mx, std::size_t i) -> TG& { return mx.component(i); },
-           py::arg("i"), py::return_value_policy::reference_internal);
-
-  // NOTE: filters::TrajectoryGGIWEKF is bound by the generated emit_filters.
-  // do NOT re-bind it here or pybind errors on a duplicate type registration.
-
-  auto tg = m.def_submodule("multiObjectTrackers");
-  py::class_<TPHD>(tg, "TrajectoryGGIWPHD")
-      .def(py::init<>())
-      .def(py::init([](const filters::Filter<TG>& filter, py::kwargs kwargs) {
-          return std::make_unique<TPHD>(filter, brewpy_PHD_config<TPHD>(kwargs));
-      }), py::arg("filter"))
-      .def("set_filter", [](TPHD& p, const filters::Filter<TG>& f) { p.set_filter(f.clone()); }, py::arg("filter"))
-      .def("set_birth_model", [](TPHD& p, const TGMix& b) { p.set_birth_model(b.clone()); }, py::arg("birth"))
-      .def("set_intensity", [](TPHD& p, const TGMix& i) { p.set_intensity(i.clone()); }, py::arg("intensity"))
-      .def("set_measurement_components", [](TPHD& p, const GGMix& z) { p.set_measurement_components(z); }, py::arg("z"))
-      .def("set_detection_field", [](TPHD& p, const Eigen::MatrixXd& field, double radius, double pd_out)
-           { p.set_detection_field(field, radius, pd_out); }, py::arg("field"), py::arg("radius"), py::arg("pd_out"))
-      .def("set_prob_detection", &TPHD::set_prob_detection, py::arg("pd"))
-      .def("set_prob_survive", &TPHD::set_prob_survive, py::arg("ps"))
-      .def("set_clutter_rate", &TPHD::set_clutter_rate, py::arg("rate"))
-      .def("set_clutter_density", &TPHD::set_clutter_density, py::arg("density"))
-      .def("set_extract_threshold", &TPHD::set_extract_threshold, py::arg("t"))
-      .def("set_prune_threshold", &TPHD::set_prune_threshold, py::arg("t"))
-      .def("set_merge_threshold", &TPHD::set_merge_threshold, py::arg("t"))
-      .def("set_max_components", &TPHD::set_max_components, py::arg("n"))
-      .def("set_gate_threshold", &TPHD::set_gate_threshold, py::arg("t"))
-      .def("predict", [](TPHD& p, int f, double dt) { p.predict(f, dt); }, py::arg("frame"), py::arg("dt"))
-      .def("correct", [](TPHD& p, const Eigen::MatrixXd& z) { p.correct(z); }, py::arg("measurements"))
-      .def("cleanup", &TPHD::cleanup)
-      .def("latest", [](TPHD& p) { return brewpy_latest<TPHD, TGMix>(p); });
-  tg.def("PHD", [](const filters::Filter<TG>& filter, py::kwargs kwargs) { return std::make_unique<TPHD>(filter, brewpy_PHD_config<TPHD>(kwargs)); }, py::arg("filter"));
-  brewpy_bind_categorical_intent<TG>(m, "TrajectoryGGIW");
+      .def("size", &Mix::size).def("__len__", &Mix::size)
+      .def("weight", &Mix::weight, py::arg("i"))
+      .def("component", [](Mix& mix, std::size_t i) -> Dist& {
+        if (i >= mix.size()) throw py::index_error();
+        return mix.component(i);
+      }, py::arg("i"), py::return_value_policy::reference_internal)
+      .def("merge", [](Mix& mix, double threshold, double rotation) { mix.merge(threshold, rotation); },
+           py::arg("threshold"), py::arg("rotation_threshold")=1.5707963267948966);
 }
 
-static void brewpy_bind_trajectory_usggiw(py::module_& m) {
-  using US = models::USGGIW<>;
-  using TUS = models::TrajectoryUSGGIW<>;
-  using TUSMix = models::Mixture<TUS>;
-  using USMix = models::Mixture<US>;
-  using EKF = filters::TrajectoryUSGGIWEKF<>;
-  using TPHD = brew::multiObjectTrackers::PHD<models::TrajectoryUSGGIW<double, Eigen::Dynamic>, Eigen::Dynamic>;
-
-  auto mdl = m.def_submodule("models");
-  py::class_<TUS>(mdl, "TrajectoryUSGGIW")
-      .def(py::init([](int state_dim, const US& initial, int max_window) {
-             return TUS(state_dim, initial, max_window);
-           }), py::arg("state_dim"), py::arg("initial"), py::arg("max_window") = 5)
-      .def_property("intent", [](const TUS& d) { return d.template augmentation<models::CategoricalIntent>(); },
-                    [](TUS& d, models::CategoricalIntent state) { d.set_augmentation(std::move(state)); })
-      .def("current", [](const TUS& trajectory) { return trajectory.current(); })
-      .def("state_history_directions", [](const TUS& trajectory) {
-             return Eigen::MatrixXd(trajectory.state_history_directions());
-           })
-      .def("state_history_angular_velocities", [](const TUS& trajectory) {
-             return Eigen::MatrixXd(trajectory.state_history_angular_velocities());
-           })
-      .def("window_directions", [](const TUS& trajectory) {
-             return Eigen::MatrixXd(trajectory.window_directions());
-           })
-      .def("window_angular_velocities", [](const TUS& trajectory) {
-             return Eigen::MatrixXd(trajectory.window_angular_velocities());
-           })
-      .def("window_size", &TUS::window_size);
-  py::class_<TUSMix>(mdl, "TrajectoryUSGGIWMixture")
-      .def(py::init<>())
-      .def("add_component", [](TUSMix& mixture, const TUS& component, double weight) {
-             mixture.add_component(TUS(component), weight);
-           }, py::arg("component"), py::arg("weight"))
-      .def("size", &TUSMix::size).def("__len__", &TUSMix::size)
-      .def("weight", &TUSMix::weight, py::arg("i"))
-      .def("component", [](TUSMix& mixture, std::size_t i) -> TUS& {
-             return mixture.component(i);
-           }, py::arg("i"), py::return_value_policy::reference_internal);
-
-  auto package = m.def_submodule("multiObjectTrackers");
-  py::class_<TPHD>(package, "TrajectoryUSGGIWPHD")
-      .def(py::init<>())
-      .def(py::init([](const filters::Filter<TUS>& filter, py::kwargs kwargs) {
-          return std::make_unique<TPHD>(filter, brewpy_PHD_config<TPHD>(kwargs));
-      }), py::arg("filter"))
-      .def("set_filter", [](TPHD& phd, const filters::Filter<TUS>& filter) {
-             phd.set_filter(filter.clone());
-           }, py::arg("filter"))
-      .def("set_birth_model", [](TPHD& phd, const TUSMix& birth) {
-             phd.set_birth_model(birth.clone());
-           }, py::arg("birth"))
-      .def("set_intensity", [](TPHD& phd, const TUSMix& intensity) {
-             phd.set_intensity(intensity.clone());
-           }, py::arg("intensity"))
-      .def("set_measurement_components", [](TPHD& phd, const USMix& reports) {
-             phd.set_measurement_components(reports);
-           }, py::arg("reports"))
-      .def("set_detection_field", [](TPHD& phd, const Eigen::MatrixXd& field,
-                                      double radius, double pd_out) {
-             phd.set_detection_field(field, radius, pd_out);
-           }, py::arg("field"), py::arg("radius"), py::arg("pd_out"))
-      .def("set_grouped_detection_field", [](TPHD& phd, const Eigen::MatrixXd& field,
-                                               const std::vector<int>& groups,
-                                               double radius, double pd_out) {
-             phd.set_grouped_detection_field(field, groups, radius, pd_out);
-           }, py::arg("field"), py::arg("groups"), py::arg("radius"), py::arg("pd_out"))
-      .def("set_prob_detection", &TPHD::set_prob_detection, py::arg("pd"))
-      .def("set_prob_survive", &TPHD::set_prob_survive, py::arg("ps"))
-      .def("set_clutter_rate", &TPHD::set_clutter_rate, py::arg("rate"))
-      .def("set_clutter_density", &TPHD::set_clutter_density, py::arg("density"))
-      .def("set_extract_threshold", &TPHD::set_extract_threshold, py::arg("threshold"))
-      .def("set_prune_threshold", &TPHD::set_prune_threshold, py::arg("threshold"))
-      .def("set_merge_threshold", &TPHD::set_merge_threshold, py::arg("threshold"))
-      .def("set_max_components", &TPHD::set_max_components, py::arg("count"))
-      .def("set_gate_threshold", &TPHD::set_gate_threshold, py::arg("threshold"))
-      .def("predict", &TPHD::predict, py::arg("frame"), py::arg("dt"))
-      .def("correct", &TPHD::correct, py::arg("measurements"))
-      .def("cleanup", &TPHD::cleanup)
-      .def("expected_cardinality", &TPHD::expected_cardinality)
-      .def("latest", [](TPHD& phd) { return brewpy_latest<TPHD, TUSMix>(phd); });
-  package.def("PHD", [](const filters::Filter<TUS>& filter, py::kwargs kwargs) { return std::make_unique<TPHD>(filter, brewpy_PHD_config<TPHD>(kwargs)); }, py::arg("filter"));
-  brewpy_bind_categorical_intent<TUS>(m, "TrajectoryUSGGIW");
-}
-
-// Fusion overloads share one module. Submodules are bound to lvalues because
-// def_submodule returns a prvalue and brewpy_bind_fusion takes module_& by reference.
-void brewpy_bind_spherical_tracking(py::module_& m);
-
-static void brewpy_static_extra(py::module_& m) {
-  brewpy_intent_bindings(m);
-  auto fusion = m.def_submodule("utils").def_submodule("fusion");
-  brewpy_bind_fusion<models::GGIW<>, models::USGGIW<>, models::IGGIW<>>(fusion);
-  brewpy_bind_trajectory_ggiw(m);
-  brewpy_bind_trajectory_usggiw(m);
-  brewpy_bind_spherical_tracking(m);
-
-  auto tm = m.def_submodule("utils").def_submodule("registration");
-  py::class_<utils::registration::PointCloud, std::shared_ptr<utils::registration::PointCloud>>(tm, "PointCloud")
-      .def(py::init<Eigen::MatrixXd>(), py::arg("points"))
-      .def_property_readonly("points", [](const utils::registration::PointCloud& c) {
-        return Eigen::MatrixXd(c.points());
+template<class Dist>
+static void brewpy_mixture_operations(py::module_& m, const std::string& name) {
+  using Mix = models::Mixture<Dist>;
+  auto models_module = m.def_submodule("models");
+  py::reinterpret_borrow<py::class_<Mix>>(models_module.attr((name+"Mixture").c_str()))
+      .def("clone", &Mix::clone)
+      .def("clear", &Mix::clear)
+      .def("empty", &Mix::empty)
+      .def_property("weights", [](const Mix& mix) { return Eigen::VectorXd(mix.weights()); },
+                    [](Mix& mix, const Eigen::VectorXd& weights) {
+        if (weights.size() != static_cast<Eigen::Index>(mix.size())) throw py::value_error("Weight count must match mixture size");
+        mix.weights() = weights;
       })
-      .def("num_points", &utils::registration::PointCloud::num_points)
-      .def("dim", &utils::registration::PointCloud::dim);
-
-  auto ms = m.def_submodule("utils").def_submodule("measurement_sampling");
-  ms.def("sample_pc", [](const Eigen::MatrixXd& points, int count) {
-      utils::registration::PointCloud cloud(points);
-      return Eigen::MatrixXd(utils::measurement_sampling::sample_pc(cloud, count).points());
-  }, py::arg("points"), py::arg("count"));
-
-  py::class_<utils::registration::TemplateLibrary, std::shared_ptr<utils::registration::TemplateLibrary>>(tm, "TemplateLibrary")
-      .def(py::init<>())
-      .def("add", [](utils::registration::TemplateLibrary& lib, const Eigen::MatrixXd& pts) {
-        return lib.add(utils::registration::PointCloud(pts));
-      }, py::arg("points"))
-      .def("add", [](utils::registration::TemplateLibrary& lib,
-                     const Eigen::MatrixXd& pts, const Eigen::MatrixXd& normals) {
-        return lib.add(utils::registration::PointCloud(pts, normals));
-      }, py::arg("points"), py::arg("normals"))
-      .def("size", &utils::registration::TemplateLibrary::size);
-
-  py::class_<utils::registration::IcpBase, std::shared_ptr<utils::registration::IcpBase>>(tm, "IcpBase");
-  py::class_<utils::registration::PointToPointIcp, utils::registration::IcpBase,
-             std::shared_ptr<utils::registration::PointToPointIcp>> p2p(tm, "PointToPointIcp");
-  p2p.def(py::init<>())
-     .def("set_params", [](utils::registration::PointToPointIcp& obj, int max_iterations, double tolerance,
-                           double max_correspondence_dist, double sigma_sq, double trim_fraction) {
-      utils::registration::IcpParams p;
-      p.max_iterations = max_iterations;
-      p.tolerance = tolerance;
-      p.max_correspondence_dist = max_correspondence_dist;
-      p.sigma_sq = sigma_sq;
-      p.trim_fraction = trim_fraction;
-      obj.set_params(p);
-    }, py::arg("max_iterations") = 50, py::arg("tolerance") = 1e-6,
-       py::arg("max_correspondence_dist") = 1e10, py::arg("sigma_sq") = 1.0,
-       py::arg("trim_fraction") = 1.0);
-
-  py::class_<utils::registration::PointToPlaneIcp, utils::registration::IcpBase,
-             std::shared_ptr<utils::registration::PointToPlaneIcp>> p2l(tm, "PointToPlaneIcp");
-  p2l.def(py::init<>())
-     .def("set_params", [](utils::registration::PointToPlaneIcp& obj, int max_iterations, double tolerance,
-                           double max_correspondence_dist, double sigma_sq, double trim_fraction,
-                           double observability_threshold) {
-      utils::registration::IcpParams p;
-      p.max_iterations = max_iterations;
-      p.tolerance = tolerance;
-      p.max_correspondence_dist = max_correspondence_dist;
-      p.sigma_sq = sigma_sq;
-      p.trim_fraction = trim_fraction;
-      p.observability_threshold = observability_threshold;
-      obj.set_params(p);
-    }, py::arg("max_iterations") = 50, py::arg("tolerance") = 1e-6,
-       py::arg("max_correspondence_dist") = 1e10, py::arg("sigma_sq") = 1.0,
-       py::arg("trim_fraction") = 1.0, py::arg("observability_threshold") = 0.0);
-
-  py::class_<utils::registration::PcaIcp, utils::registration::IcpBase,
-             std::shared_ptr<utils::registration::PcaIcp>>(tm, "PcaIcp")
-      .def(py::init([](std::shared_ptr<utils::registration::IcpBase> inner,
-                       const Eigen::MatrixXd& source_template) {
-        return std::make_shared<utils::registration::PcaIcp>(
-            inner->clone(), utils::registration::PointCloud(source_template));
-      }), py::arg("inner_icp"), py::arg("source_template"));
+      .def("add_components", &Mix::add_components)
+      .def("remove_component", [](Mix& mix, std::size_t i) {
+        if (i >= mix.size()) throw py::index_error();
+        mix.remove_component(i);
+      })
+      .def("reduce", &Mix::reduce, py::arg("prune_threshold"), py::arg("merge_threshold"),
+           py::arg("capacity"), py::arg("rotation_threshold")=1.5707963267948966);
+  auto fusion = m.def_submodule("utils").def_submodule("fusion");
+  fusion.def("arithmetic_average", [](const std::vector<const Mix*>& sources, std::vector<double> weights) {
+    return std::make_unique<Mix>(utils::fusion::arithmetic_average<Dist>(sources, std::move(weights)));
+  }, py::arg("sources"), py::arg("weights")=std::vector<double>{});
+  fusion.def("prune", [](Mix& mix, double threshold) { utils::fusion::prune(mix, threshold); });
+  fusion.def("cap", [](Mix& mix, std::size_t count) { utils::fusion::cap(mix, count); });
 }
+
+template<class Dist, class Initial>
+static void brewpy_bind_trajectory(py::module_& module, const char* name) {
+  auto cls = py::class_<Dist>(module, name)
+      .def(py::init<int, const Initial&, int>(), py::arg("state_dim"), py::arg("initial"), py::arg("max_window")=5)
+      .def("current", [](const Dist& d) { return d.current(); })
+      .def("window_size", &Dist::window_size)
+      .def("max_window_size", &Dist::max_window_size)
+      .def("state_history_means", [](const Dist& d) { return Eigen::MatrixXd(d.state_history_means()); })
+      .def_property_readonly("mean", [](const Dist& d) { return Eigen::VectorXd(d.mean()); })
+      .def_property_readonly("covariance", [](const Dist& d) { return Eigen::MatrixXd(d.covariance()); })
+      .def("set_max_history", &Dist::set_max_history)
+      .def("clear_augmentation", &Dist::clear_augmentation)
+      .def_property("intent", [](const Dist& d) { return d.template augmentation<models::CategoricalIntent>(); },
+                    [](Dist& d, models::CategoricalIntent state) { d.set_augmentation(std::move(state)); });
+  if constexpr (requires(const Dist& d) { d.state_history_directions(); }) {
+    cls.def("state_history_directions", &Dist::state_history_directions)
+       .def("state_history_angular_velocities", &Dist::state_history_angular_velocities)
+       .def("window_directions", &Dist::window_directions)
+       .def("window_angular_velocities", &Dist::window_angular_velocities);
+  }
+}
+
+
+void brewpy_bind_configuration(py::module_& m);

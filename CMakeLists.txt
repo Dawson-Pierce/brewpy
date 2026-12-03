@@ -1,10 +1,9 @@
-# brewpy: pybind11 bindings for BREW, auto-generated from the @mex annotations in the brew
-# submodule (the same annotations that drive the MATLAB MEX build in brew-lab).
+# brewpy: pybind11 bindings generated from BREW's @mex and @python annotations.
 #
 #   cmake -S . -B build -DBREW_TARGET=desktop && cmake --build build
 #
 # Builds _brewpy<ext> and copies it next to brewpy/__init__.py so `import brewpy` works.
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.20)
 project(brewpy LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -29,21 +28,29 @@ find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
 set(PYBIND11_FINDPYTHON ON)
 find_package(pybind11 CONFIG REQUIRED)
 
-# regenerate the bindings from the @mex annotations on every configure/build
+# Regenerate bindings when the native annotations or generator change.
 set(GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/generator_files)
 set(GENERATED ${CMAKE_CURRENT_BINARY_DIR}/bindings_generated.cpp)
 file(GLOB_RECURSE BREW_HEADERS CONFIGURE_DEPENDS
      ${CMAKE_CURRENT_SOURCE_DIR}/brew/include/brew/*.hpp)
-add_custom_command(
-  OUTPUT ${GENERATED}
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${GEN_DIR}/generate_pybind.py ${GEN_DIR}/pybind_static.cpp.in ${BREW_HEADERS})
+execute_process(
   COMMAND ${Python3_EXECUTABLE} ${GEN_DIR}/generate_pybind.py
-          --brew ${CMAKE_CURRENT_SOURCE_DIR}/brew --out ${GENERATED}
+          --brew ${CMAKE_CURRENT_SOURCE_DIR}/brew --out ${GENERATED} --split
+  COMMAND_ERROR_IS_FATAL ANY)
+file(GLOB GENERATED_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/bindings_*.cpp)
+add_custom_command(
+  OUTPUT ${GENERATED_SOURCES} ${CMAKE_CURRENT_BINARY_DIR}/bindings_common.hpp
+         ${CMAKE_CURRENT_BINARY_DIR}/configuration_types.hpp
+  COMMAND ${Python3_EXECUTABLE} ${GEN_DIR}/generate_pybind.py
+          --brew ${CMAKE_CURRENT_SOURCE_DIR}/brew --out ${GENERATED} --split
   DEPENDS ${GEN_DIR}/generate_pybind.py ${GEN_DIR}/pybind_static.cpp.in ${BREW_HEADERS}
-  COMMENT "Generating brewpy bindings from @mex annotations"
+  COMMENT "Generating brewpy bindings from BREW header annotations"
   VERBATIM)
 
-pybind11_add_module(_brewpy ${GENERATED} src/spherical_tracking.cpp)
-target_include_directories(_brewpy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/brew/include)
+pybind11_add_module(_brewpy NO_EXTRAS ${GENERATED_SOURCES} src/configuration.cpp)
+target_include_directories(_brewpy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/brew/include ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(_brewpy PRIVATE brew)
 
 # drop the built module into the python package so `import brewpy` resolves with no install

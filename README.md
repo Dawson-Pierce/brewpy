@@ -1,9 +1,9 @@
 # brewpy
 
-Python bindings for the BREW C++ tracking library. The binding generator and
-handwritten bindings preserve the local implementation, including unpublished
-working-tree updates. They are generated from the same `@mex`-annotated BREW
-headers as the MATLAB bindings.
+Python bindings for the BREW C++ tracking library. BREW header annotations select
+the exposed types, constructors, fields, and functions. Shared `@mex` metadata
+describes density/filter/RFS families; `@python` metadata describes additional
+computational APIs and Python conversion policies. Estimation executes in BREW.
 
 ## Public API
 
@@ -21,8 +21,9 @@ and report fusion in `utils.fusion`. Old application/package namespaces are remo
 brewpy/
   brew/                    BREW Git submodule
   brewpy/__init__.py       Python package
-  generator_files/        Binding generator and handwritten bindings
-  src/spherical_tracking.cpp  Spherical setup and fusion bindings
+  generator_files/        Annotation parser and generic binding policies
+  src/configuration.cpp  Native configuration adapters; types selected by annotations
+  test.py                 Simple API checks and regression test entry point
   CMakeLists.txt
   requirements.txt
 ```
@@ -190,8 +191,16 @@ tracker class. TmEkf no longer exposes `set_impulse_prior`, `set_impulse_max`,
 motion model's prior. Trajectory filters and IMM require their own compatible
 branching implementation; they do not silently apply a mismatched impulse model.
 
-After building, run the binding regressions with
-`python -m unittest discover -s tests`.
+After building, run all simple API checks and binding regressions with:
+
+```sh
+python test.py
+```
+
+This includes direct Kalman prediction/correction, two scans through each RFS
+algorithm, density/mixture interfaces, numerical utilities, and the existing
+pose, intent, impulse, birth, and spherical fusion regressions. For annotation
+checks before compiling, use `python test.py --generator-only`.
 
 Use Python 3.10+, a C++20 compiler, CMake 3.20+, and installed Eigen 3.4 headers.
 In a virtual environment, from this checkout:
@@ -239,7 +248,7 @@ likelihood and pose-observation settings. PHD supports `prob_detection`,
 `prob_survive`, `clutter_rate`, `clutter_density`, `max_history`, `prune_threshold`,
 `merge_threshold`, `merge_rotation_threshold`, `max_components`,
 `extract_threshold`, `gate_threshold`, `cluster_object`, `birth_model`, and
-`intensity`. This includes the two bound trajectory PHD specializations.
+`intensity`. This includes all bound trajectory PHD specializations.
 Unspecified fields retain existing defaults; `None` leaves a field unspecified.
 Unknown names and incompatible types raise errors. Constructors use the native
 Config and existing setters; there is no Python inference or wrapper class.
@@ -249,4 +258,46 @@ in the journal. Other filter and RFS types retain their existing constructors.
 
 The generator reads `@mex_config` field names from the native class and obtains
 each field type with `decltype`; it contains no second set of numeric defaults.
+
+## Annotation-driven coverage
+
+All twelve annotated density families, their single-object filters and mixtures,
+and all six RFS algorithms are generated from the native catalog. This includes
+Gaussian, GGIW, orientation GGIW, IGGIW, template pose, unit-sphere GGIW, and their
+trajectory forms. Each RFS factory selects the density from its native filter.
+The same density metadata instantiates categorical intent and Bernoulli bindings.
+GCI is exposed where BREW supplies a compatible implementation; arithmetic
+fusion and mixture reduction use the native generic operations.
+
+The computational utilities include dynamics/impulses, clustering, assignment,
+OSPA/GOSPA, registration/ICP, point-cloud and mesh sampling, sphere geometry,
+SO(3), and elementary symmetric functions. Python uses `double` and dynamic
+state storage, with adapters for fixed-state dynamics. Arbitrary C++ template
+instantiations, abstract implementation bases, and internal helper types are not
+separate Python APIs. Plotting stays in Python.
+
+`build/binding_coverage.json` records the generated catalog. Generated C++ is
+split by density into build-directory files to limit compiler memory; these
+files are not maintained or committed. CMake regenerates them when annotations
+or generator policies change.
+
+For an ordinary additional native class, annotate its header, for example:
+
+```cpp
+// @python {"kind":"class","type":"utils::Example","namespace":"utils","name":"Example","constructors":[[["scale","double"]]],"methods":["evaluate"]}
+```
+
+For a free function, declare its argument types alongside its Python name:
+
+```cpp
+// @python {"kind":"function","namespace":"utils","name":"example","params":[["value","double"]]}
+```
+
+Constructor defaults may reference native constants/default objects. `fields`
+exposes data members; `properties` exposes const accessors; `method_args` adds
+named/default arguments. Overloads use typed parameters. Ownership conversions
+(mixtures, cloned filters, point clouds) use shared generic binding policies.
+The generator has no per-journal density or filter allowlist. A genuinely new
+ownership policy may need a generic adapter, but existing class names and
+journal settings do not belong in the generator.
 
