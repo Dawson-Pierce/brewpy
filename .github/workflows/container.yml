@@ -56,7 +56,10 @@ jobs:
             fi
           }
           for name in brew brewpy barrel; do
-            if [[ -d "$name" ]]; then dependency "$name" "$name"; fi
+            # A Python package directory is not a dependency submodule.
+            if [[ "$(git ls-files --stage -- "$name")" == 160000\ * ]]; then
+              dependency "$name" "$name"
+            fi
           done
 
       - name: Build image
