@@ -61,6 +61,15 @@ The default compile parallelism is two; `--build-arg BUILD_JOBS=6` selects six.
 The existing local CMake build remains available and builds the nested source
 normally when `BREW_PREBUILT_LIBRARY` is not specified.
 
+The Docker compilation layer depends on the BREW base image, Python build
+requirements, CMake configuration, binding generator, and C++ sources. Runtime
+Python files, `README.md`, `test.py`, and `tests/` are copied afterward, so changes
+to those files reuse the compiled extension when the build cache is available.
+Actions imports that cache from the previous published image. The first build
+after adopting this layer layout compiles once; subsequent documentation/test
+updates do not. Changing the base image or compilation arguments still requires
+the relevant layers to rebuild.
+
 ### Computational API and local build
 
 The spherical tracking API includes `multiObjectTrackers.SphericalPHDConfig`,

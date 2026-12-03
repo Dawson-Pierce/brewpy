@@ -14,9 +14,12 @@ ENV PATH="/opt/venv/bin:${PATH}" \
 WORKDIR /app/brewpy
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY . .
+# Only native build inputs precede compilation.
+COPY CMakeLists.txt ./
+COPY generator_files ./generator_files
+COPY src ./src
 # Headers, annotations, and archive all come from the same BREW image.
-RUN ln -s /opt/brew brew
+RUN mkdir -p brewpy && ln -s /opt/brew brew
 ARG BUILD_JOBS=2
 RUN cmake -S . -B /tmp/brewpy-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DBREW_PREBUILT_LIBRARY=/opt/brew/lib/libbrew.a \
@@ -24,4 +27,10 @@ RUN cmake -S . -B /tmp/brewpy-build -G Ninja \
         -DPython3_EXECUTABLE=/opt/venv/bin/python \
     && cmake --build /tmp/brewpy-build --parallel ${BUILD_JOBS} \
     && rm -rf /tmp/brewpy-build
+
+# Runtime Python, documentation, and tests do not invalidate the compiled layer.
+# COPY merges this directory with the extension produced above.
+COPY brewpy ./brewpy
+COPY tests ./tests
+COPY test.py README.md ./
 CMD ["python", "test.py"]
