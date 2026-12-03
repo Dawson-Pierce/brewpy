@@ -22,7 +22,17 @@ set(BREW_BUILD_EXAMPLES OFF CACHE BOOL "Build BREW examples with the Python bind
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/brew/CMakeLists.txt")
   message(FATAL_ERROR "BREW source is missing. Initialize the brew submodule before building: git submodule update --init --recursive")
 endif()
-add_subdirectory(brew)
+set(BREW_PREBUILT_LIBRARY "" CACHE FILEPATH "Optional compiled BREW archive (Docker base image)")
+if(BREW_PREBUILT_LIBRARY)
+  find_package(Eigen3 3.4 REQUIRED NO_MODULE)
+  add_library(brew STATIC IMPORTED)
+  set_target_properties(brew PROPERTIES
+    IMPORTED_LOCATION "${BREW_PREBUILT_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/brew/include"
+    INTERFACE_LINK_LIBRARIES Eigen3::Eigen)
+else()
+  add_subdirectory(brew)
+endif()
 
 find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
 set(PYBIND11_FINDPYTHON ON)

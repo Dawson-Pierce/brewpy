@@ -37,6 +37,32 @@ git submodule update --init --recursive
 
 ## Build
 
+### Standalone Docker image
+
+From this brewpy checkout in PowerShell:
+
+```powershell
+docker build -t brew:local ./brew
+docker build -t brewpy:local .
+docker run --rm brewpy:local
+```
+
+The last command runs `python test.py`. To open a shell instead:
+
+```powershell
+docker run --rm -it brewpy:local bash
+```
+
+The working directory is `/app/brewpy`; run `python test.py` there. No journal
+image is needed. BREW's headers, annotations, and compiled archive come from
+the same `brew:local` image. Rebuild BREW first after native source changes,
+then rebuild brewpy. The `BREW_IMAGE` build argument selects a different tag.
+The default compile parallelism is two; `--build-arg BUILD_JOBS=6` selects six.
+The existing local CMake build remains available and builds the nested source
+normally when `BREW_PREBUILT_LIBRARY` is not specified.
+
+### Computational API and local build
+
 The spherical tracking API includes `multiObjectTrackers.SphericalPHDConfig`,
 `multiObjectTrackers.USGGIWPHD`, `utils.fusion.ReportFusion`, and
 `multiObjectTrackers.TrajectoryUSGGIWPHD`. Estimation and report fusion
@@ -301,3 +327,51 @@ The generator has no per-journal density or filter allowlist. A genuinely new
 ownership policy may need a generic adapter, but existing class names and
 journal settings do not belong in the generator.
 
+## Published Docker images (GHCR)
+
+`.github/workflows/container.yml` builds, tests, and publishes
+`ghcr.io/dawson-pierce/brewpy` on pushes to `main`, `v*` tags, or a manual
+**Actions → Build and publish container → Run workflow** request. This becomes
+active after the workflow and Docker changes are committed and pushed.
+It uses the built-in `GITHUB_TOKEN` with `packages: write`; no personal token
+or registry-password secret is required.
+
+After the first successful publication, open the package on GitHub and choose
+**Package settings → Change visibility → Public** once. GHCR initially creates
+private packages even for public repositories. Public visibility lets coworkers
+pull without signing in and lets other repositories reuse the images.
+
+Once published, download and run without building locally:
+
+```powershell
+docker run --pull=always --rm ghcr.io/dawson-pierce/brewpy:latest
+```
+
+The default command runs `test.py`. For an interactive shell:
+
+```powershell
+docker run --pull=always --rm -it ghcr.io/dawson-pierce/brewpy:latest bash
+```
+
+Successful builds also publish `sha-<full-source-commit>` and, for `v*` tags,
+the matching release tag. `latest` is updated only by successful main-branch
+builds. Pin a commit tag for a particular source version, or a registry digest
+for an exact archived image.
+
+Dependent images use the commits recorded in the Git submodules, not the
+dependencies' moving `latest` tags. If the matching dependency image is not
+available or accessible, Actions builds that pinned checkout locally before
+building this image. This handles first publication and concurrent upstream
+builds without a separate cross-repository token. All dependency checkouts must
+include their standalone Dockerfiles.
+
+Each repository publishes on its own update. To adopt a new dependency, update
+and commit its submodule pointer in the consuming repository. Push BREW first,
+then brewpy with its updated BREW pointer; push BARREL separately; finally push
+the journal repositories with their updated brewpy/BARREL pointers. This keeps
+published journals tied to the intended versions instead of changing their
+dependencies automatically.
+
+The workflows validate builds before pushing images. They do not run the full
+multi-seed journal simulations. Images currently target Linux x86-64, matching
+the validated Docker environment.

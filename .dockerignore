@@ -1,0 +1,11 @@
+**/.git
+.github
+**/__pycache__
+**/*.pyc
+**/*.so
+**/*.pyd
+**/build
+**/build-*
+**/.venv
+**/.pytest_cache
+brew

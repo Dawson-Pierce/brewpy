@@ -1,0 +1,107 @@
+name: Build and publish container
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Sign in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Resolve pinned dependency images
+        shell: bash
+        run: |
+          set -euo pipefail
+          dependency() {
+            local context="$1" name="$2" revision origin repository image
+            revision="$(git -C "$context" rev-parse HEAD)"
+            origin="$(git -C "$context" remote get-url origin)"
+            repository="${origin#https://github.com/}"
+            repository="${repository#git@github.com:}"
+            repository="${repository%.git}"
+            image="ghcr.io/${repository,,}:sha-$revision"
+            if docker pull "$image"; then
+              docker tag "$image" "$name:local"
+            else
+              echo "No accessible image for $repository at $revision; building the pinned checkout."
+              test -f "$context/Dockerfile" || {
+                echo "Update the $context submodule to a revision with its standalone Dockerfile."
+                return 1
+              }
+              if [[ -d "$context/brew" ]]; then
+                dependency "$context/brew" brew
+              fi
+              docker build --build-arg BUILDKIT_INLINE_CACHE=1 -t "$name:local" "$context"
+            fi
+          }
+          for name in brew brewpy barrel; do
+            if [[ -d "$name" ]]; then dependency "$name" "$name"; fi
+          done
+
+      - name: Build image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "SOURCE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
+          docker pull "$image:latest" || true
+          docker build --cache-from "$image:latest" \
+            --build-arg BUILDKIT_INLINE_CACHE=1 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            -t "$image:sha-$SOURCE_SHA" .
+
+      - name: Test before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$IMAGE:sha-$SOURCE_SHA"
+          if [[ -f simulate.py ]]; then
+            docker run --rm "$image" python simulate.py --help
+            docker run --rm "$image" latexmk -version
+            docker run --rm "$image" python -m pip check
+          elif [[ -f test.py ]]; then
+            docker run --rm "$image" python test.py
+          elif [[ -f pyproject.toml ]]; then
+            docker run --rm -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+              "$image" python -m unittest discover -s tests -p 'test_*.py'
+            docker run --rm "$image" python -m pip check
+          else
+            docker run --rm "$image" bash -c 'test -s /opt/brew/lib/libbrew.a'
+          fi
+
+      - name: Publish tested image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:sha-$SOURCE_SHA"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            docker tag "$IMAGE:sha-$SOURCE_SHA" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            docker tag "$IMAGE:sha-$SOURCE_SHA" "$IMAGE:$GITHUB_REF_NAME"
+            docker push "$IMAGE:$GITHUB_REF_NAME"
+          fi
